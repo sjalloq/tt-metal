@@ -4,7 +4,6 @@
 
 # Test for eltwise binary operations with reuse_dest on Quasar.
 
-
 import pytest
 import torch
 from helpers.format_config import DataFormat
