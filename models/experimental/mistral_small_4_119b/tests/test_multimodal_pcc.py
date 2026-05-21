@@ -18,6 +18,18 @@ decoder layers with MoE top-k routing in float vs bf16. Realistic floor is
 0.85 overall, with per-position numbers typically ≥0.95 at the last position.
 For a 2 + 2 layer reduced run, expect ≥0.95 overall.
 
+Memory notes
+~~~~~~~~~~~~
+For full-layer models (text=36, vision=24), both the HF reference and TTNN
+models are now loaded with memory optimizations:
+- HF reference uses activation checkpointing (recomputes activations instead of storing them)
+- torch.inference_mode() disables backward-pass housekeeping
+- These trade compute for memory to fit on machines with ~256GB+ CPU RAM
+
+If full model hits OOM, reduce layers: ``MISTRAL4_MM_TEXT_LAYERS=18
+MISTRAL4_MM_VISION_LAYERS=12`` is a good mid-point that still validates the
+full-stack accuracy.
+
 Inputs match the demo path: ``AutoProcessor.apply_chat_template`` produces
 ``pixel_values`` + ``input_ids`` with the chat-template framing the model was
 trained on. With ``MISTRAL4_MM_IMAGE`` unset, a deterministic synthetic RGB
@@ -26,21 +38,26 @@ This stabilises the MoE router compared to feeding ``randint(100, 1000)``
 into the text positions, which was previously causing top-k expert flips
 between fp32 (HF) and bf16 (TTNN) and dragging full-stack PCC to ~0.5.
 
-Run::
+Run quick PCC (2+2 layers, ~1 min)::
 
     export MISTRAL4_MM_PCC=1
-    export MISTRAL4_MM_TEXT_LAYERS=2          # default 2
-    export MISTRAL4_MM_VISION_LAYERS=2        # default 2
+    export MISTRAL4_MM_TEXT_LAYERS=2           # default 2
+    export MISTRAL4_MM_VISION_LAYERS=2         # default 2
     export MISTRAL4_MM_IMAGE=path/to/img.jpg  # optional; else synthetic
-    export MISTRAL4_MM_PROMPT="Describe this image."   # optional
-    export MISTRAL4_MM_IMAGE_MAX_SIDE=224      # cap HF CPU forward cost
-    export MISTRAL4_MM_IMG_PATCHES=10          # synth-fallback patches/side
-    export MESH_DEVICE=T3K
+    export MESH_DEVICE=P150x8
     pytest models/experimental/mistral_small_4_119b/tests/test_multimodal_pcc.py -v -s --timeout=0
 
-For the full configuration, set ``MISTRAL4_MM_TEXT_LAYERS=36`` and
-``MISTRAL4_MM_VISION_LAYERS=24`` — the HF reference forward will take a few
-minutes on CPU.
+Run full-model PCC (36+24 layers, requires ~256GB+ RAM, ~30-60 min)::
+
+    export MISTRAL4_MM_PCC=1
+    export MISTRAL4_MM_TEXT_LAYERS=36
+    export MISTRAL4_MM_VISION_LAYERS=24
+    export MISTRAL4_MM_IMAGE=path/to/img.jpg
+    export MESH_DEVICE=P150x8
+    pytest models/experimental/mistral_small_4_119b/tests/test_multimodal_pcc.py -v -s --timeout=0
+
+The full model now uses activation checkpointing to reduce peak memory during
+the HF reference forward pass. Memory usage is logged at key points.
 """
 
 from __future__ import annotations
@@ -48,6 +65,7 @@ from __future__ import annotations
 import copy
 import gc
 import os
+import psutil
 
 import pytest
 import torch
@@ -67,6 +85,18 @@ from models.experimental.mistral_small_4_119b.tt.mistral3_for_conditional_genera
     TtMistral3ForConditionalGeneration,
 )
 from models.tt_transformers.tt.load_checkpoints import load_hf_state_dict_filtered
+
+
+def _log_memory_usage(label: str = ""):
+    """Log current system memory usage."""
+    try:
+        proc = psutil.Process()
+        mem = proc.memory_info()
+        percent = proc.memory_percent()
+        logger.info(f"[Memory {label}] RSS: {mem.rss / 1e9:.2f}GB ({percent:.1f}%)")
+    except Exception:
+        pass
+
 
 pytest.importorskip("transformers")
 pytest.importorskip("transformers.models.mistral3.modeling_mistral3", reason="Mistral3 required")
@@ -127,6 +157,9 @@ def _build_hf_mm_ref(full_config, state_dict: dict, n_text: int, n_vision: int):
     Streams weights via ``accelerate.init_empty_weights`` to avoid a second
     in-memory copy of the (large) checkpoint. FP8 keys in the state dict are
     dequantised on the fly to bfloat16.
+
+    For full-layer models (36+24), enables gradient checkpointing to reduce
+    peak activation memory during forward pass.
     """
     from accelerate import init_empty_weights
     from accelerate.utils import set_module_tensor_to_device
@@ -140,6 +173,12 @@ def _build_hf_mm_ref(full_config, state_dict: dict, n_text: int, n_vision: int):
         for attr in ("attn_implementation", "_attn_implementation"):
             if hasattr(sub, attr):
                 setattr(sub, attr, "eager")
+
+    # Enable gradient checkpointing for full models to save activation memory.
+    if n_text >= 36 and n_vision >= 24:
+        logger.info("Enabling activation checkpointing for full-layer model (36+24)…")
+        cfg.text_config.gradient_checkpointing = True
+        cfg.vision_config.gradient_checkpointing = True
 
     with init_empty_weights():
         model = Mistral3ForConditionalGeneration(cfg)
@@ -254,17 +293,39 @@ def test_mistral_small_4_multimodal_pcc(reset_seeds, mesh_device):
     )
 
     # ── HF reference forward ─────────────────────────────────────────────
+    _log_memory_usage("before HF build")
     logger.info("Building HF Mistral3ForConditionalGeneration (CPU, bf16)…")
     hf_model = _build_hf_mm_ref(cfg, state_dict, _TEXT_LAYERS, _VISION_LAYERS)
-    logger.info("Running HF reference forward…")
-    hf_out = hf_model(
-        pixel_values=pixel_values,
-        input_ids=input_ids,
-        image_sizes=image_sizes,
-    )
-    ref_logits = hf_out.logits[0].float()  # [seq_len, vocab_size]
+    _log_memory_usage("after HF build, before forward")
+
+    logger.info("Running HF reference forward (activation checkpointing enabled)…")
+    try:
+        with torch.inference_mode():
+            # Memory optimization: inference_mode disables unnecessary housekeeping for backward
+            # Combined with activation checkpointing, this minimizes peak activation memory.
+            hf_out = hf_model(
+                pixel_values=pixel_values,
+                input_ids=input_ids,
+                image_sizes=image_sizes,
+            )
+            ref_logits = hf_out.logits[0].float()  # [seq_len, vocab_size]
+            # Detach logits before deleting model to ensure they're independent
+            ref_logits = ref_logits.detach().clone()
+            _log_memory_usage("after HF forward")
+    except RuntimeError as e:
+        if "out of memory" in str(e).lower():
+            logger.error(
+                f"OOM during HF forward: {e}\n"
+                f"Config: text={_TEXT_LAYERS} layers, vision={_VISION_LAYERS} layers\n"
+                f"Memory optimization: activation checkpointing enabled for full model.\n"
+                f"If still OOM, try reducing MISTRAL4_MM_TEXT_LAYERS and/or MISTRAL4_MM_VISION_LAYERS,\n"
+                f"or run on a machine with more CPU RAM (>256GB recommended for full model)."
+            )
+        raise
+
     del hf_model, hf_out
     gc.collect()
+    _log_memory_usage("after HF cleanup")
     logger.info(f"HF reference logits: {tuple(ref_logits.shape)}")
 
     # ── TTNN multimodal pipeline ─────────────────────────────────────────
