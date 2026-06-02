@@ -25,6 +25,7 @@ namespace ckernel {
  */
 // clang-format on
 enum { ADD_UNARY = 0, SUB_UNARY = 1, MUL_UNARY = 2, DIV_UNARY = 3, RSUB_UNARY = 4 };
+#ifndef ARCH_QUASAR
 ALWI void add_unary_tile(uint32_t idst, uint32_t param1) {
     MATH((llk_math_eltwise_unary_sfpu_binop_with_scalar<APPROX, ADD_UNARY>(idst, param1)));
 }
@@ -32,11 +33,13 @@ ALWI void add_unary_tile(uint32_t idst, uint32_t param1) {
 ALWI void sub_unary_tile(uint32_t idst, uint32_t param1) {
     MATH((llk_math_eltwise_unary_sfpu_binop_with_scalar<APPROX, SUB_UNARY>(idst, param1)));
 }
+#endif
 
 ALWI void mul_unary_tile(uint32_t idst, uint32_t param1) {
     MATH((llk_math_eltwise_unary_sfpu_binop_with_scalar<APPROX, MUL_UNARY>(idst, param1)));
 }
 
+#ifndef ARCH_QUASAR
 ALWI void div_unary_tile(uint32_t idst, uint32_t param1) {
     MATH((llk_math_eltwise_unary_sfpu_binop_with_scalar<APPROX, DIV_UNARY>(idst, param1)));
 }
@@ -82,6 +85,7 @@ ALWI void add_unary_tile_int32(uint32_t idst, uint32_t param1) {
 ALWI void sub_unary_tile_int32(uint32_t idst, uint32_t param1) {
     MATH((llk_math_eltwise_unary_sfpu_binop_with_scalar_sub_int32<APPROX, 8>(idst, param1)));
 }
+#endif
 
 /**
  * Please refer to documentation for any_init.
