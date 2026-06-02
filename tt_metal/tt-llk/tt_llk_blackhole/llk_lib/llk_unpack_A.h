@@ -234,7 +234,7 @@ inline void _llk_unpack_A_init_(
 }
 
 template <BroadcastType BType = BroadcastType::NONE>
-inline void _llk_unpack_A_uninit_([[maybe_unused]] const std::uint32_t face_r_dim)
+inline void _llk_unpack_A_uninit_()
 {
 }
 

@@ -188,7 +188,7 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape, const 
  * @param unpA_tensor_shape: Tensor shape for source A operand
  * @param unpB_tensor_shape: Tensor shape for source B operand
  */
-inline void _llk_unpack_AB_uninit_([[maybe_unused]] const ckernel::TensorShape unpA_tensor_shape, [[maybe_unused]] const ckernel::TensorShape unpB_tensor_shape)
+inline void _llk_unpack_AB_uninit_()
 {
 }
 

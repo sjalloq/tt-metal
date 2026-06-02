@@ -284,7 +284,7 @@ inline void _llk_pack_init_(
     TT_SETADCXX(p_setadc::PAC, pack_x_dim - 1, 0x0);
 }
 
-inline void _llk_pack_uninit_([[maybe_unused]] const std::uint32_t face_r_dim)
+inline void _llk_pack_uninit_()
 {
 }
 

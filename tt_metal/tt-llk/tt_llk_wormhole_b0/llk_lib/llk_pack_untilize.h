@@ -160,7 +160,7 @@ inline void _llk_pack_untilize_init_(const std::uint32_t pack_dst_format, const 
     }
 }
 
-inline void _llk_pack_untilize_uninit_([[maybe_unused]] const std::uint32_t face_r_dim)
+inline void _llk_pack_untilize_uninit_()
 {
 }
 
