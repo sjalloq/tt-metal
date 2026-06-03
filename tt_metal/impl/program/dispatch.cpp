@@ -2979,25 +2979,25 @@ void reset_worker_dispatch_state_on_device(
 }
 
 void set_num_worker_sems_on_dispatch(
-    IDevice* device, SystemMemoryManager& manager, uint8_t cq_id, uint32_t num_worker_sems) {
+    IDevice* device,
+    SystemMemoryManager& manager,
+    uint8_t cq_id,
+    uint32_t num_worker_sems,
+    tt::stl::Span<const uint32_t> workers_per_sub_device) {
     // Not needed for regular dispatch kernel
     if (!MetalContext::instance().get_dispatch_query_manager().dispatch_s_enabled()) {
         return;
     }
     TT_ASSERT(num_worker_sems <= DispatchSettings::DISPATCH_MESSAGE_ENTRIES);
-    DispatchArray<uint32_t> workers_per_sub_device{};
-    if (auto* mesh_device = dynamic_cast<distributed::MeshDevice*>(device); mesh_device != nullptr) {
-        for (uint32_t i = 0; i < num_worker_sems; ++i) {
-            auto sub_device_id = SubDeviceId(static_cast<uint8_t>(i));
-            workers_per_sub_device[i] =
-                mesh_device->num_worker_cores(HalProgrammableCoreType::TENSIX, sub_device_id) +
-                mesh_device->num_worker_cores(HalProgrammableCoreType::ACTIVE_ETH, sub_device_id);
-        }
-    } else {
+    DispatchArray<uint32_t> default_workers_per_sub_device{};
+    if (workers_per_sub_device.empty()) {
         TT_ASSERT(num_worker_sems == 1);
+        TT_ASSERT(dynamic_cast<distributed::MeshDevice*>(device) == nullptr);
         auto grid_size = device->compute_with_storage_grid_size();
-        workers_per_sub_device[0] = grid_size.x * grid_size.y + device->get_active_ethernet_cores(true).size();
+        default_workers_per_sub_device[0] = grid_size.x * grid_size.y + device->get_active_ethernet_cores(true).size();
+        workers_per_sub_device = tt::stl::Span<const uint32_t>(default_workers_per_sub_device.data(), num_worker_sems);
     }
+    TT_ASSERT(workers_per_sub_device.size() == num_worker_sems);
     tt::tt_metal::DeviceCommandCalculator calculator;
     calculator.add_dispatch_set_num_worker_sems();
     calculator.add_dispatch_set_sub_device_worker_counts(num_worker_sems);
@@ -3006,8 +3006,7 @@ void set_num_worker_sems_on_dispatch(
     HugepageDeviceCommand command_sequence(cmd_region, cmd_sequence_sizeB);
     command_sequence.add_dispatch_set_num_worker_sems(num_worker_sems, DispatcherSelect::DISPATCH_SUBORDINATE);
     command_sequence.add_dispatch_set_sub_device_worker_counts(
-        tt::stl::Span<const uint32_t>(workers_per_sub_device.data(), num_worker_sems),
-        DispatcherSelect::DISPATCH_SUBORDINATE);
+        workers_per_sub_device, DispatcherSelect::DISPATCH_SUBORDINATE);
     manager.issue_queue_push_back(cmd_sequence_sizeB, cq_id);
     manager.fetch_queue_reserve_back(cq_id);
     manager.fetch_queue_write(cmd_sequence_sizeB, cq_id);
