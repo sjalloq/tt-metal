@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <tt-metalium/vector_aligned.hpp>
@@ -115,6 +116,36 @@ TEST(DeviceCommandTest, AddDispatchSetNumWorkerSems) {
     HostMemDeviceCommand command(calculator.write_offset_bytes());
     command.add_dispatch_set_num_worker_sems(0, DispatcherSelect::DISPATCH_MASTER);
     EXPECT_EQ(command.size_bytes(), command.write_offset_bytes());
+}
+
+// TODO: This test here should just be a command check like the one above.
+//       I think its checking the whole cycle which is redundant. Doesn't actually
+//       touch the pipeline at all.
+TEST(DeviceCommandTest, AddDispatchSetSubDeviceWorkerCounts) {
+    constexpr uint32_t num_sub_devices = 3;
+    std::array<uint32_t, num_sub_devices> workers_per_sub_device = {4, 7, 2};
+
+    DeviceCommandCalculator calculator;
+    calculator.add_dispatch_set_sub_device_worker_counts(num_sub_devices);
+
+    HostMemDeviceCommand command(calculator.write_offset_bytes());
+    command.add_dispatch_set_sub_device_worker_counts(
+        tt::stl::Span<const uint32_t>(workers_per_sub_device.data(), workers_per_sub_device.size()),
+        DispatcherSelect::DISPATCH_SUBORDINATE);
+    EXPECT_EQ(command.size_bytes(), command.write_offset_bytes());
+
+    auto* prefetch_cmd = reinterpret_cast<CQPrefetchCmd*>(command.data());
+    uint32_t relay_length = prefetch_cmd->relay_inline.length;
+    EXPECT_EQ(relay_length, sizeof(CQDispatchCmd) + num_sub_devices * sizeof(uint32_t));
+
+    auto* dispatch_cmd =
+        reinterpret_cast<CQDispatchCmd*>(reinterpret_cast<uint8_t*>(command.data()) + sizeof(CQPrefetchCmd));
+    uint32_t serialized_num_sub_devices = dispatch_cmd->set_sub_device_worker_counts.num_sub_devices;
+    EXPECT_EQ(serialized_num_sub_devices, num_sub_devices);
+    auto* serialized_workers_per_sub_device = reinterpret_cast<uint32_t*>(dispatch_cmd + 1);
+    for (size_t i = 0; i < workers_per_sub_device.size(); ++i) {
+        EXPECT_EQ(serialized_workers_per_sub_device[i], workers_per_sub_device[i]);
+    }
 }
 
 TEST(DeviceCommandTest, AddDispatchSetGoSignalNocData) {

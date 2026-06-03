@@ -1291,6 +1291,13 @@ re_run_command:
             cmd_ptr += sizeof(CQDispatchCmd);
             break;
 
+        case CQ_DISPATCH_SET_SUB_DEVICE_WORKER_COUNTS:
+            // DPRINT("cmd_set_sub_device_worker_counts\n");
+            // This command is only used by dispatch_s
+            ASSERT(0);
+            cmd_ptr += sizeof(CQDispatchCmd);  // TODO: Don't we need to skip all the array elements too?
+            break;
+
         case CQ_DISPATCH_SET_GO_SIGNAL_NOC_DATA: set_go_signal_noc_data(); break;
 
         case CQ_DISPATCH_CMD_SET_WRITE_OFFSET: {
