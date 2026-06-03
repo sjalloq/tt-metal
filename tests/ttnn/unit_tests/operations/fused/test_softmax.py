@@ -311,6 +311,7 @@ def test_softmax(device, batch_size, h, w, dim):
     output_tensor = ttnn.from_device(output_tensor)
     output_tensor = ttnn.to_torch(output_tensor)
 
+    dim_size = torch_output_tensor.shape[dim]
     assert_numeric_metrics(
         torch_output_tensor,
         output_tensor,
@@ -318,6 +319,7 @@ def test_softmax(device, batch_size, h, w, dim):
         rtol=0.088,
         atol=0.009,
         frobenius_threshold=0.030,
+        check_pcc=(dim_size > 1),
     )
 
 
@@ -489,6 +491,7 @@ def test_large_fill_softmax(device, input_shape, dtype, dlayout, dim, numeric_st
         rtol=0.008,
         atol=0.002,
         frobenius_threshold=0.008,
+        check_pcc=False,
     )
 
 

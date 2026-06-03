@@ -821,7 +821,15 @@ def test_edgecase_dims_eltwise_scalar_matrix_math(input_shape, scalar, ttnn_fn, 
     golden_fn = ttnn.get_golden_function(ttnn_op)
     torch_output_tensor = golden_fn(torch_input_tensor_a, scalar)
 
-    assert_with_pcc(torch_output_tensor, tt_output_tensor, 0.999)
+    if ttnn_fn == "divide":
+        assert_with_ulp(
+            torch_output_tensor,
+            tt_output_tensor,
+            ulp_threshold=2,
+            allow_nonfinite=True,
+        )
+    else:
+        assert_with_pcc(torch_output_tensor, tt_output_tensor, 0.999)
 
 
 @pytest.mark.parametrize("input_shape", [(1, 1, 1, 1), (3, 3, 15, 15), (3, 3, 17, 17), (3, 3, 33, 33)])

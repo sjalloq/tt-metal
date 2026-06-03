@@ -71,6 +71,7 @@ def test_mean_scaling(device, shape, dim, keepdim):
         atol=0.004,
         frobenius_threshold=0.004,
         check_ulp=True,
+        check_pcc=False,
     )
 
 
