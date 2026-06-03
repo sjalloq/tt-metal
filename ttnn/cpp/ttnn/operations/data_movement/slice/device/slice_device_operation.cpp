@@ -12,6 +12,7 @@
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_rm_stride.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile_tensor_args.hpp"
+#include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
 
 #include <tt-metalium/constants.hpp>
 
@@ -143,7 +144,10 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
     if (has_step) {  // if all ones modify before passing in to function
         TT_FATAL(
             tensor_args.input.layout() == Layout::ROW_MAJOR, "Strided slice is only supported for row major layout");
-        TT_FATAL(!tensor_args.input.is_sharded(), "Strided slice is not supported for sharded tensor");
+        // Strided + sharded is natively supported via the upgraded reader/writer kernels which
+        // route every per-row NOC call through tt::data_movement::common::noc_async_*_sharded.
+        // The strided-output-write-to-BLOCK/WIDTH-sharded path uses the same writer; cross-shard
+        // splitting is handled transparently inside the helper.
         TT_FATAL(
             args.step.size() == args.slice_end.rank(),
             "Number of steps {} must match number of ends/starts {}",
@@ -214,9 +218,35 @@ SliceDeviceOperation::spec_return_value_t SliceDeviceOperation::compute_output_s
         }
     }
     ttnn::Shape output_tensor_shape(std::move(out_shape));
+
+    // Synthesize an output shard spec when the caller asks for a sharded output but didn't
+    // pre-compute the spec (typical for cross-config cases like interleaved -> sharded, or
+    // rank>4 inputs where slice.cpp can't safely scale the input's spec). Mirrors transpose's
+    // derive_effective_output_memory_config: only reuse the input's geometry via
+    // adjust_shard_spec_to_shape when the requested output memory_layout matches the input's
+    // (otherwise the scaled spec is meaningless for the new layout — e.g. HEIGHT-shard shape
+    // (h_per_core, full_W) doesn't fit WIDTH_SHARDED semantics). Fall back to a fresh
+    // full-grid spec via generate_transpose_shard_spec.
+    auto output_mem_config = args.output_mem_config;
+    if (output_mem_config.is_sharded() && !output_mem_config.shard_spec().has_value()) {
+        std::optional<tt::tt_metal::ShardSpec> derived;
+        if (input_tensor.is_sharded() && input_tensor.memory_config().shard_spec().has_value() &&
+            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.logical_shape().rank() == output_tensor_shape.rank()) {
+            derived = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
+                *input_tensor.memory_config().shard_spec(), input_tensor.logical_shape(), output_tensor_shape);
+        }
+        if (!derived.has_value()) {
+            derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
+                input_tensor, output_tensor_shape, output_mem_config.memory_layout());
+        }
+        output_mem_config =
+            tt::tt_metal::MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);
+    }
+
     return ttnn::TensorSpec(
         output_tensor_shape,
-        tt::tt_metal::TensorLayout(input_tensor.dtype(), PageConfig(input_tensor.layout()), args.output_mem_config));
+        tt::tt_metal::TensorLayout(input_tensor.dtype(), PageConfig(input_tensor.layout()), output_mem_config));
 }
 
 Tensor SliceDeviceOperation::create_output_tensors(
@@ -243,7 +273,18 @@ SliceDeviceOperation::program_factory_t SliceDeviceOperation::select_program_fac
     bool has_step = std::any_of(args.step.cbegin(), args.step.cend(), [](uint32_t s) { return s != 1; });
 
     if (input.layout() == Layout::ROW_MAJOR) {
-        if (input.is_sharded()) {
+        // Fast path: HEIGHT_SHARDED in + HEIGHT_SHARDED out, no step. Uses globally-allocated CBs
+        // (no NOC traffic for the input) — matches the SliceRmShardedProgramFactory's invariants.
+        // Every other RM case (BLOCK/WIDTH sharded in, mixed shard-types, sharded->interleaved,
+        // interleaved->sharded, strided + sharded) flows through SliceRmProgramFactory or
+        // SliceRmStrideProgramFactory, which call noc_async_*_sharded helpers and handle any
+        // buffer type natively via TensorAccessor.
+        const bool height_sharded_in_out_no_step =
+            input.is_sharded() &&
+            input.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+            args.output_mem_config.is_sharded() &&
+            args.output_mem_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED && !has_step;
+        if (height_sharded_in_out_no_step) {
             return SliceRmShardedProgramFactory{};
         }
         if (has_step) {
@@ -251,7 +292,7 @@ SliceDeviceOperation::program_factory_t SliceDeviceOperation::select_program_fac
         }
         return SliceRmProgramFactory{};
     }
-    // Layout::TILE
+    // Layout::TILE — TensorAccessor at tile granularity handles all sharded buffer types natively.
     return SliceTileProgramFactory{};
 }
 
