@@ -502,15 +502,20 @@ void ControlPlane::init_control_plane(
                     fixed_asic_position_pinnings.insert(
                         fixed_asic_position_pinnings.end(), mesh_pinnings.begin(), mesh_pinnings.end());
                 } else if (!is_1d && mesh_chip_count % 32 == 0) {
-                    // Apply galaxy corner pinnings (multiple of 32 chips, not 1D). A single galaxy (==32 chips)
-                    // pins all four logical corners to the four tray corners (one per tray). A multi-galaxy mesh
-                    // (>32) pins only the NW corner, to avoid over-constraining the multi-galaxy solve. This
-                    // matches the anchor baked into the rank bindings by generate_rank_bindings (Phase 1), so
-                    // both stages place the galaxy pin identically.
-                    const bool nw_corner_only = mesh_chip_count > 32;
+                    // Apply galaxy corner pinnings (multiple of 32 chips, not 1D). When a host owns less than a
+                    // full galaxy (per-host slice < 32 chips), the auto-generated rank binding can place node 0
+                    // off the physical NW corner and the corner pin gets reconciled away, folding the mesh; so
+                    // anchor the NW corner (a single galaxy keeps all four corners; a multi-galaxy mesh pins only
+                    // the NW corner, to avoid over-constraining the solve) -- matching the anchor baked into the
+                    // rank bindings by generate_rank_bindings (Phase 1). When a host owns a full galaxy or more,
+                    // the original four-corner pinning already maps correctly, so it is left unchanged.
+                    const bool sub_galaxy_sliced =
+                        this->mesh_graph_->get_mesh_shape(mesh_id, MeshHostRankId{0}).mesh_size() < 32;
+                    const bool hard_pin_node_0 = sub_galaxy_sliced || (world_size == 1);
+                    const bool nw_corner_only = sub_galaxy_sliced && (mesh_chip_count > 32);
                     auto mesh_pinnings =
                         tt::tt_metal::experimental::tt_fabric::get_galaxy_fixed_asic_position_pinnings_for_mesh(
-                            mesh_id, mesh_shape, /*hard_pin_node_0=*/true, /*nw_corner_only=*/nw_corner_only);
+                            mesh_id, mesh_shape, hard_pin_node_0, nw_corner_only);
                     fixed_asic_position_pinnings.insert(
                         fixed_asic_position_pinnings.end(), mesh_pinnings.begin(), mesh_pinnings.end());
                 }
