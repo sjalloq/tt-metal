@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <hostdevcommon/common_values.hpp>
 namespace tt::tt_metal {
 namespace detail {
 
@@ -29,6 +30,7 @@ constexpr uint32_t PREFETCH_CORE_TELEMETRY_SIGNATURE = detail::pack("PREF");
 // Used to invalidate the telemetry buffer
 constexpr uint32_t INVALID_TELEMETRY_SIGNATURE = 0;
 
+constexpr uint32_t MAX_SUB_DEVICES = DISPATCH_MAX_MESSAGE_ENTRIES;
 struct __attribute__((packed, aligned(4))) PrefetchCoreTelemetry {
     uint32_t version = DISPATCH_TELEMETRY_VERSION;
     uint32_t signature = PREFETCH_CORE_TELEMETRY_SIGNATURE;
@@ -42,12 +44,16 @@ struct __attribute__((packed, aligned(4))) DispatchCoreTelemetry {
     uint32_t signature = DISPATCH_CORE_TELEMETRY_SIGNATURE;
     uint32_t upstream_blocked_count = 0;
     uint32_t upstream_unblocked_count = 0;
-    uint32_t program_count = 0;                  // Dispatch or sub
-    uint64_t last_program_launch_timestamp = 0;  // Sub
-    uint64_t running_program_timestamp = 0;      // Compute, increments while programs are running
-    uint64_t current_timestamp = 0;              // Compute
-    uint8_t program_is_running = 0;              // Sub set, compute unset (or perhaps all compute, but we
-                                                 // need to figure out if it will know when the program starts)
+    uint32_t program_count = 0;
+
+    uint64_t last_work_launch_timestamp[MAX_SUB_DEVICES] = {0};  // Sub write, compute read
+    uint64_t running_work_timestamp[MAX_SUB_DEVICES] = {0};      // Compute write
+    // Sub write, compute read (or perhaps all compute, but we
+    // need to figure out if it will know when the program starts.
+    // If so, we can maybe switch to a flag based bitmask)
+    uint8_t sub_device_work_count[MAX_SUB_DEVICES] = {0};
+
+    uint64_t current_timestamp = 0;  // Compute
 };
 // TODO: Figure out layout for eth based distributed dispatch
 
