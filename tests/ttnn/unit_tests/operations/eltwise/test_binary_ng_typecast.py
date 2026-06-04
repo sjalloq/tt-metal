@@ -821,15 +821,25 @@ def test_edgecase_dims_eltwise_scalar_matrix_math(input_shape, scalar, ttnn_fn, 
     golden_fn = ttnn.get_golden_function(ttnn_op)
     torch_output_tensor = golden_fn(torch_input_tensor_a, scalar)
 
-    if ttnn_fn == "divide":
+    if ttnn_fn == "divide" and scalar == 0.0:
+        g_nonfinite = ~torch.isfinite(torch_output_tensor)
+        d_nonfinite = ~torch.isfinite(tt_output_tensor)
+        torch.testing.assert_close(
+            g_nonfinite, d_nonfinite, msg="Non-finite positions differ between golden and device"
+        )
+        finite_mask = torch.isfinite(torch_output_tensor) & torch.isfinite(tt_output_tensor)
+        if finite_mask.any():
+            assert_with_ulp(
+                torch_output_tensor[finite_mask],
+                tt_output_tensor[finite_mask],
+                ulp_threshold=3,
+            )
+    else:
         assert_with_ulp(
             torch_output_tensor,
             tt_output_tensor,
-            ulp_threshold=2,
-            allow_nonfinite=True,
+            ulp_threshold=3,
         )
-    else:
-        assert_with_pcc(torch_output_tensor, tt_output_tensor, 0.999)
 
 
 @pytest.mark.parametrize("input_shape", [(1, 1, 1, 1), (3, 3, 15, 15), (3, 3, 17, 17), (3, 3, 33, 33)])
