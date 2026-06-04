@@ -21,7 +21,7 @@ struct RingJointSDPADeviceOperation {
     using tensor_args_t = RingJointSDPAInputs;
     using spec_return_value_t = RingJointSDPAResultSpec;
     using tensor_return_value_t = RingJointSDPAResult;
-    using program_factory_t = std::variant<RingJointSDPAProgramFactory>;
+    using program_factory_t = std::variant<RingJointSDPAMeshWorkloadFactory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);

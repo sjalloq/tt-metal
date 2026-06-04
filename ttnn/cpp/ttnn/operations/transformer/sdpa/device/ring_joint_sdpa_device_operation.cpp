@@ -520,6 +520,9 @@ RingJointSDPAResult RingJointSDPADeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
     const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    const bool kv_pad_rotation_enabled = args.has_kv_pad_rotation();
+    const auto cache_key_logical_n = kv_pad_rotation_enabled ? 0 : args.logical_n;
+
     std::vector<Tensor> input_tensors = {tensor_args.input_q, tensor_args.input_k};
     if (tensor_args.input_v.has_value()) {
         input_tensors.emplace_back(tensor_args.input_v.value());
@@ -541,15 +544,13 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
         args.scale,
         args.is_causal,
         args.is_balanced,
-        args.logical_n,
+        cache_key_logical_n,
         args.ring_size,
         args.compute_kernel_config,
         args.program_config,
         args.ccl_core_grid_offset,
-        // kv_cache_batch_idx is a reader runtime arg, but descriptor cache-hit patching only updates buffer rt args.
-        // Keep the value in the op hash so a cached Program never reuses stale scalar rt args for another slot.
-        args.kv_cache_batch_idx,
-        args.kv_actual_isl,
+        args.kv_cache_batch_idx.has_value(),
+        kv_pad_rotation_enabled,
         tensor_args.has_latent_v(),
         tensor_args.v_num_heads(),
         tensor_args.v_head_dim(args.latent_v_head_dim),
