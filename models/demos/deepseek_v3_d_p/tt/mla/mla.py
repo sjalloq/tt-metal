@@ -695,7 +695,6 @@ class ttMLA:
             cluster_axis=self.sp_axis,
             mesh_device=self.mesh_device,
             topology=self.ccl_topology,
-            subdevice_id=self.tt_ccl.worker_sub_device_id,
             ccl_core_grid_offset=self.tt_ccl.ring_attention_ccl_core_grid_offset,
             use_column_major_ccl=True,
             is_causal=True,
