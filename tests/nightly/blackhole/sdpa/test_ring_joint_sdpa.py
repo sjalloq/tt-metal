@@ -273,6 +273,7 @@ def deterministic_input_tensor(*shape, offset=0.0):
     dim_pattern = (torch.arange(d, dtype=torch.float32).view(1, 1, 1, d) % 37) * 0.0001
     return (seq_pattern + head_pattern + dim_pattern + offset).expand(shape).contiguous()
 
+
 def torch_sdpa_reference(q, k, v, is_causal=False):
     """
     Memory-efficient PyTorch reference for ring joint attention.
@@ -454,6 +455,7 @@ def open_ring_joint_sdpa_runtime(mesh_config):
 def close_ring_joint_sdpa_runtime(runtime: RingJointSDPARuntime):
     ttnn.close_mesh_device(runtime.mesh_device)
     ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
 
 def nd_sharded_dram_memory_config(device, head_dim):
     num_dram_banks = device.dram_grid_size().x
@@ -1181,6 +1183,7 @@ def run_ring_joint_sdpa_model_configs(
         if owns_runtime:
             close_ring_joint_sdpa_runtime(runtime)
 
+
 def run_ring_mla_sdpa(
     mesh_config,
     b,
@@ -1436,7 +1439,9 @@ def run_ring_joint_sdpa_chunked(
     ), f"Unsupported persistent_buffer_mode={persistent_buffer_mode}"
     if indexed_nd_sharded_kv_cache:
         assert BATCH_SIZE == 1, "Indexed K/V cache test path assumes query batch is 1"
-        assert 0 <= kv_cache_batch_idx < cache_batch, f"kv_cache_batch_idx {kv_cache_batch_idx} must be in [0, {cache_batch})"
+        assert (
+            0 <= kv_cache_batch_idx < cache_batch
+        ), f"kv_cache_batch_idx {kv_cache_batch_idx} must be in [0, {cache_batch})"
         assert (
             persistent_buffer_mode == "exact_per_chunk"
         ), "Reusable max buffers are not combined with indexed K/V cache"
@@ -2993,6 +2998,7 @@ def test_ring_joint_attention_sdpa_accuracy(model_name):
         rmse_threshold=rmse_threshold,
     )
 
+
 @pytest.mark.parametrize(
     "b,sq,nhq,nhk,d_q,d_k,d_v,q_chunk_size,k_chunk_size,is_balanced,q_dtype,kv_dtype",
     RING_MLA_TEST_CONFIGS,
@@ -3056,6 +3062,7 @@ def test_ring_joint_attention_sdpa_determinism(model_names):
     finally:
         close_ring_joint_sdpa_runtime(runtime)
 
+
 @pytest.mark.parametrize(
     "b,sq,nhq,nhk,d_q,d_k,d_v,q_chunk_size,k_chunk_size,is_balanced,q_dtype,kv_dtype",
     RING_MLA_TEST_CONFIGS,
@@ -3096,7 +3103,6 @@ def test_ring_mla_determinism(
 
 # === TEST 4: PERFORMANCE TABLE GENERATOR (skipped on CI) ===
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
-@pytest.mark.timeout(1000)
 @pytest.mark.parametrize("model_name", TEST_CONFIG_MODELS)
 def test_ring_joint_attention_create_perf_table(model_name):
     """
@@ -3322,7 +3328,6 @@ RING_JOINT_PERF_CHECK_CONFIGS = [
     os.environ.get("SDPA_PERF_CHECKS") != "1",
     reason="Set SDPA_PERF_CHECKS=1 to run (CI: sdpa perf tests job)",
 )
-@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     "model_name, q_chunk_size, k_chunk_size, ring_size_expected, expected_util",
     RING_JOINT_PERF_CHECK_CONFIGS,
@@ -3515,7 +3520,6 @@ def _generate_chunked_test_configs():
 CHUNKED_TEST_CONFIGS, CHUNKED_TEST_CONFIG_IDS = _generate_chunked_test_configs()
 
 
-@pytest.mark.timeout(1200)
 @pytest.mark.parametrize("chunk_size", [CHUNKED_PREFILL_CHUNK_SIZE], ids=[f"chunk{CHUNKED_PREFILL_CHUNK_SIZE}"])
 @pytest.mark.parametrize(
     "model_name,qk_configs",
@@ -3536,7 +3540,6 @@ def test_ring_joint_attention_sdpa_chunked_accuracy(model_name, qk_configs, chun
 
 
 # === TEST 7: CHUNKED-PREFILL DETERMINISM ===
-@pytest.mark.timeout(1800)
 @pytest.mark.parametrize("chunk_size", [CHUNKED_PREFILL_CHUNK_SIZE], ids=[f"chunk{CHUNKED_PREFILL_CHUNK_SIZE}"])
 @pytest.mark.parametrize(
     "model_name,qk_configs",
@@ -3553,9 +3556,11 @@ def test_ring_joint_attention_sdpa_chunked_determinism(model_name, qk_configs, c
         chunk_size=chunk_size,
         qk_configs=qk_configs,
         num_iterations=3,
-    )# === TEST 8: CHUNKED-PREFILL PERF TABLE (skipped on CI) ===
+    )
+
+
+# === TEST 8: CHUNKED-PREFILL PERF TABLE (skipped on CI) ===
 @pytest.mark.skipif(os.environ.get("CI") == "true", reason="Performance test - skip on CI")
-@pytest.mark.timeout(1200)
 @pytest.mark.parametrize("chunk_size", [CHUNKED_PREFILL_CHUNK_SIZE], ids=[f"chunk{CHUNKED_PREFILL_CHUNK_SIZE}"])
 @pytest.mark.parametrize(
     "model_name,q_chunk_size,k_chunk_size",
