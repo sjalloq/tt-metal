@@ -64,6 +64,7 @@ def run_reduce_scatter_impl(
     worker_sub_device_id = ttnn.SubDeviceId(0)
     sub_device_stall_group = [worker_sub_device_id]
 
+    sub_device_manager = None
     if use_sub_devices:
         sub_device_manager = bh_1d_mesh_device.create_sub_device_manager([worker_sub_device], 0)
         bh_1d_mesh_device.load_sub_device_manager(sub_device_manager)
@@ -239,7 +240,9 @@ def run_reduce_scatter_impl(
     finally:
         bh_1d_mesh_device.reset_sub_device_stall_group()
         if use_sub_devices:
-            bh_1d_mesh_device.remove_sub_device_manager(sub_device_manager)
+            bh_1d_mesh_device.clear_loaded_sub_device_manager()
+            if sub_device_manager is not None:
+                bh_1d_mesh_device.remove_sub_device_manager(sub_device_manager)
 
 
 @skip_for_wormhole_b0()
