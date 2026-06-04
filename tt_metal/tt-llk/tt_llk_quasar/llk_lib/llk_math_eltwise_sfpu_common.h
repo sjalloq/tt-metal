@@ -43,6 +43,12 @@ inline void _llk_math_eltwise_sfpu_init_()
     _llk_math_sfpu_init_();
 }
 
+template <DstSync Dst, bool Accum>
+inline void _llk_math_eltwise_sfpu_assert_dst_index_(std::uint32_t dst_index, [[maybe_unused]] const char* message)
+{
+    LLK_ASSERT((dst_index < get_dest_max_tiles<Dst, Accum, DstTileShape::Tile32x32>()), message);
+}
+
 template <typename Callable, typename... Args>
 inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_mode_(Callable&& sfpu_func, VectorMode vector_mode, Args&&... args)
 {
