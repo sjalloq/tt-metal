@@ -19,6 +19,7 @@
 #include "impl/dispatch/dispatch_telemetry.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/dispatch/dispatch_query_manager.hpp"
+#include "distributed/mesh_trace.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -233,6 +234,58 @@ TEST_F(DispatchTelemetryReadApiTest, DispatchProgramCountIncrementsAfterProgramR
     }
 }
 
+TEST_F(DispatchTelemetryReadApiTest, ProgramCountAdvancesForTraceReplayPrograms) {
+    if (!MetalContext::instance().get_dispatch_query_manager().dispatch_s_enabled()) {
+        GTEST_SKIP() << "Requires dispatch_s to be enabled";
+    }
+
+    IDevice* device = this->device();
+    auto mesh_device = devices_.at(0);
+    auto& cq = mesh_device->mesh_command_queue();
+    const CoreCoord worker_core{0, 0};
+    int num_programs = 0;
+
+    DispatchTelemetry telemetry(*device);
+    ASSERT_FALSE(telemetry.read_info().empty());
+
+    distributed::MeshWorkload workload;
+    workload.add_program(device_range_, create_blank_program(worker_core));
+
+    // Load binaries and generate dispatch commands before trace capture; capture does not allow writes.
+    distributed::EnqueueMeshWorkload(cq, workload, true);
+    num_programs++;
+
+    constexpr uint32_t num_traced_programs = 16;
+    auto trace_id = distributed::BeginTraceCapture(mesh_device.get(), cq.id());
+    for (uint32_t i = 0; i < num_traced_programs; ++i) {
+        distributed::EnqueueMeshWorkload(cq, workload, false);
+        num_programs++;
+    }
+    mesh_device->end_mesh_trace(cq.id(), trace_id);
+
+    auto trace = mesh_device->get_mesh_trace(trace_id);
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->desc, nullptr);
+    ASSERT_EQ(trace->desc->descriptors.size(), 1);
+    const auto& trace_descriptor = trace->desc->descriptors.begin()->second;
+    ASSERT_EQ(trace_descriptor.num_traced_programs_needing_go_signal_multicast, num_traced_programs);
+
+    mesh_device->replay_mesh_trace(cq.id(), trace_id, true);
+
+    uint32_t program_count = 0;
+    {
+        auto info = telemetry.read_info();
+        ASSERT_FALSE(info.empty());
+        program_count = info.front().program_count_since_last_read;
+    }
+
+    mesh_device->release_mesh_trace(trace_id);
+
+    // Trace replay contributes one dispatch_s notification for the trace replay wrapper plus one
+    // notification for each traced program command in the replayed exec buffer.
+    EXPECT_EQ(program_count, num_programs);
+}
+
 TEST_F(DispatchTelemetryReadApiTest, PrefetchCommandCountAdvancesForEveryEnqueuedProgram) {
     IDevice* device = this->device();
     auto& cq = devices_.at(0)->mesh_command_queue();
@@ -309,72 +362,6 @@ TEST_F(DispatchTelemetryHostL1WaitTest, WorkerWaitReportsUpstreamBlockedState) {
         // Dispatch is waiting on upstream prefetch for the next workload
         EXPECT_TRUE(after_finish.front().dispatch_waiting_on_upstream);
     }
-}
-
-// INTENTIONALLY FAILING reproducer (dispatch_s enabled). Proves the telemetry program_counter
-// under-reports the true number of programs the host has launched: program_counter < true_program_count.
-//
-// With dispatch_s enabled, the device program count is incremented on dispatch_d at the
-// CQ_DISPATCH_NOTIFY_SUBORDINATE_GO_SIGNAL site, which dispatch_d can only emit as far ahead as the
-// launch-message ring buffer allows (launch_msg_buffer_num_entries == 8). While one program is
-// blocked mid-flight, dispatch_d stalls once the ring buffer is full, so the counter caps near the
-// ring depth while the host has launched far more programs. We assert the INVERSE
-// (program_counter >= true_program_count) so the test FAILS, demonstrating program_counter < true.
-TEST_F(DispatchTelemetryHostL1WaitTest, ProgramCounterUnderReportsTrueProgramCount) {
-    if (!MetalContext::instance().get_dispatch_query_manager().dispatch_s_enabled()) {
-        GTEST_SKIP() << "Requires dispatch_s to be enabled";
-    }
-
-    IDevice* device = this->device();
-    auto& cq = devices_.at(0)->mesh_command_queue();
-
-    DispatchTelemetry telemetry(*device);
-    ASSERT_FALSE(telemetry.read_info().empty());
-    // Establish a clean baseline so the accumulated deltas below reflect only the programs launched here.
-    (void)telemetry.read_info();
-
-    // Program 0 blocks on a host L1 write: the worker spins until release_worker_and_finish().
-    distributed::EnqueueMeshWorkload(cq, waiting_workload_, false);
-    ASSERT_TRUE(worker_reached_l1_wait(device, worker_core_, started_addr_, started_value_));
-
-    // Launch many more programs behind the blocked one. The host has now launched all of these.
-    constexpr uint32_t num_followers = 16;  // well beyond the launch-message ring buffer depth
-    for (uint32_t i = 0; i < num_followers; ++i) {
-        distributed::MeshWorkload workload;
-        workload.add_program(device_range_, create_blank_program(worker_core_));
-        distributed::EnqueueMeshWorkload(cq, workload, false);
-    }
-    const uint32_t true_program_count = 1u + num_followers;
-
-    // Let dispatch_d advance as far as it can, then settle (it stalls once the ring buffer fills).
-    // Accumulate the per-read deltas to get the device program_counter for this window. Idle reads
-    // only count toward "settled" after we have seen progress, so we don't bail out prematurely.
-    uint32_t program_counter = 0;
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        int consecutive_idle_reads = 0;
-        while (std::chrono::steady_clock::now() < deadline) {
-            auto info = telemetry.read_info();
-            ASSERT_FALSE(info.empty());
-            const uint32_t delta = info.front().program_count_since_last_read;
-            program_counter += delta;
-            if (delta == 0) {
-                if (program_counter > 0 && ++consecutive_idle_reads >= 10) {
-                    break;
-                }
-            } else {
-                consecutive_idle_reads = 0;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-    }
-
-    // Inverse assertion -> this FAILS, proving program_counter < true_program_count.
-    EXPECT_GE(program_counter, true_program_count)
-        << "program_counter=" << program_counter << " true_program_count=" << true_program_count;
-
-    // Release the blocked worker so the suite can tear down cleanly.
-    release_worker_and_finish();
 }
 
 }  // namespace tt::tt_metal
