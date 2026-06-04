@@ -312,8 +312,6 @@ def test_eltwise_binary_reuse_dest_quasar(
             golden_tensor.to(torch.bfloat16), formats.output_format
         ).to(torch_format)
 
-    test_passed = passed_test(
+    assert passed_test(
         golden_tensor, res_tensor, formats.output_format
-    )
-
-    assert test_passed, "Assert against golden failed"
+    ), "Assert against golden failed"
