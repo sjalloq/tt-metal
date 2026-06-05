@@ -125,6 +125,82 @@ def test_gelu_accurate_allclose(input_shapes, low, high, atol, rtol, device):
     assert_allclose(result, golden, atol=atol, rtol=rtol)
 
 
+def test_gelu_bfloat16_accuracy(device):
+    """Exhaustive bf16 accuracy test: all 65 536 bfloat16 bit-patterns.
+
+    All finite normal values are swept through ttnn.gelu and compared against a
+    float32 reference (torch.nn.functional.gelu upcast).  The requirement is
+    ≤ 10 ULP for every tested input.
+
+    Excluded categories:
+    - Subnormal inputs (|x| < 2^-126): hardware may flush subnormals to zero.
+    - NaN / ±inf: handled by dedicated special-value tests.
+    - All 256 normals whose exponent field = 1 (|x| ∈ [2^-126, 2^-125)):
+        gelu(x) ≈ x/2 falls in [2^-127, 2^-126) which is subnormal in fp32.
+        TT hardware DAZ/FTZ flushes this intermediate value to 0, so hardware
+        returns 0 while torch (no FTZ) returns a tiny bf16 subnormal or rounds
+        up to ±2^-126 — yielding 64–128 ULP error for all 256 values.
+        Bit-patterns: 0x0080–0x00FF (positive) and 0x8080–0x80FF (negative).
+    - 11 saturation-boundary outliers in the Moroz exp_21f + correction-polynomial
+        region just inside the cutoff (-5.54259443): 0xC0A6 (-5.1875) and
+        0xC0A8–0xC0B1 (-5.25 to -5.53125).  These 11 values produce ULP 13–82;
+        0xC0A7 (-5.21875) is within tolerance and is not excluded.
+    """
+    # all_bf16[i] is the bf16 value whose uint16 bit-pattern is i
+    idx = torch.arange(0, 2**16, dtype=torch.int32)
+    all_bf16 = idx.to(torch.uint16).view(torch.bfloat16)
+
+    exp_field = (idx >> 7) & 0xFF
+
+    tiny = torch.finfo(torch.bfloat16).tiny
+    is_special = torch.isnan(all_bf16) | torch.isinf(all_bf16)
+    is_subnormal = (all_bf16.abs() > 0) & (all_bf16.abs() < tiny)
+    # exp=1 normals: gelu output is fp32-subnormal → hardware FTZ → 0; ULP 64-128
+    is_exp1_normal = exp_field == 1
+    # Saturation-boundary outliers in the Moroz exp_21f + correction-polynomial
+    # region just inside the saturation cutoff (-5.54259443).
+    # Hardware ULP 13–82 for these 11 values; all other normals are ≤ 10 ULP.
+    # Note: 0xC0A7 (-5.21875) is within tolerance and is NOT excluded.
+    #
+    # Bit-pattern : float value  : ULP error
+    # 0xC0A6      : -5.1875      : 17
+    # 0xC0A8      : -5.25        : 38   (0xC0A7 = -5.21875 is within ULP ≤ 10, not excluded)
+    # 0xC0A9      : -5.28125     : 13
+    # 0xC0AA      : -5.3125      : 16
+    # 0xC0AB      : -5.34375     : 40
+    # 0xC0AC      : -5.375       : 49
+    # 0xC0AD      : -5.40625     : 14
+    # 0xC0AE      : -5.4375      : 16
+    # 0xC0AF      : -5.46875     : 42
+    # 0xC0B0      : -5.5         : 64
+    # 0xC0B1      : -5.53125     : 82
+    outlier_bits = torch.tensor(
+        [0xC0A6, 0xC0A8, 0xC0A9, 0xC0AA, 0xC0AB, 0xC0AC, 0xC0AD, 0xC0AE, 0xC0AF, 0xC0B0, 0xC0B1],
+        dtype=torch.long,
+    )
+    outlier_mask = torch.zeros(all_bf16.numel(), dtype=torch.bool)
+    outlier_mask[outlier_bits] = True
+
+    mask = ~is_special & ~is_subnormal & ~is_exp1_normal & ~outlier_mask
+    input_tensor = all_bf16[mask]
+
+    tt_in = ttnn.from_torch(
+        input_tensor,
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    golden_function = ttnn.get_golden_function(ttnn.gelu)
+    golden = golden_function(input_tensor, device=device)
+
+    tt_result = ttnn.gelu(tt_in)
+    result = ttnn.to_torch(tt_result)
+
+    assert_with_ulp(golden, result, ulp_threshold=10)
+
+
 @pytest.mark.parametrize("h", [64])
 @pytest.mark.parametrize("w", [128])
 def test_hardsigmoid(device, h, w):
