@@ -351,3 +351,580 @@ def test_mla(
         logger.debug("✓ Distributed synchronization completed")
 
     logger.success(f"✓ Reference and TT comparison with {weight_type} weights successful")
+
+
+def _rotated_chip_positions(kv_actual_isl, sp, chunk_local):
+    """Per-chip global position for each chip-local Q row after the server's KV-pad-aware
+    rotation, mirroring the writer kernel EXACTLY. positions[c][r] is the global token position
+    carried by chip c's r-th rotated Q row.
+
+    Slab-aware: each chip writes chunk_local rows starting at update_idxt, and the cache cell at
+    local row lr on chip c holds global position (lr // chunk_local)*chunk_size_global +
+    c*chunk_local + (lr % chunk_local). The union over all (c, r) tiles
+    [kv_actual_isl, kv_actual_isl + chunk_size_global) exactly, so the first new_actual_isl
+    positions are the contiguous valid range and the rest are pad (masked by causality) -- no
+    separate new_actual_isl plumbing needed.
+    """
+    chunk_size_global = sp * chunk_local
+    boundary_slab = kv_actual_isl // chunk_size_global
+    boundary_chip = (kv_actual_isl // chunk_local) % sp
+    boundary_offset = kv_actual_isl % chunk_local
+
+    positions = [[0] * chunk_local for _ in range(sp)]
+    for c in range(sp):
+        if c < boundary_chip:
+            update_idxt = (boundary_slab + 1) * chunk_local
+        elif c == boundary_chip:
+            update_idxt = boundary_slab * chunk_local + boundary_offset
+        else:
+            update_idxt = boundary_slab * chunk_local
+        for r in range(chunk_local):
+            lr = update_idxt + r
+            positions[c][r] = (lr // chunk_local) * chunk_size_global + c * chunk_local + (lr % chunk_local)
+    return positions
+
+
+# Each entry is a list of per-iteration valid token counts (sp=2, chunk_size_global=5120,
+# chunk_local=2560); the only requirement is tile-alignment and fitting the cache. The rope helper
+# + SDPA rotation are slab-aware, so kv_actual_isl may span multiple slabs.
+ROTATED_VALID_LISTS = [
+    [2560, 5120],  # iter0partial — original 2-iter case (only iter 0 padded)
+    [5120, 5120],  # allfull — both chunks full, rotation degenerates (sanity)
+    [2560, 2560, 5120],  # iter1rotpartial — iter 1 is BOTH rotated AND partial
+    [1280, 3840, 5120],  # iter1multichippad — iter 1 pad-fill spans both chips
+    [2560, 2560],  # lastpartial — final iter partial, exactly fills the OLD slab
+    [2592, 5120, 5120],  # padded_partial — whole-tile (1-tile) offset so the boundary chip's
+    # write straddles a slab, and kv_actual spans multiple slabs
+]
+ROTATED_VALID_IDS = ["iter0partial", "allfull", "iter1rotpartial", "iter1multichippad", "lastpartial", "padded_partial"]
+
+
+@pytest.mark.parametrize("mesh_device", [(2, 4), (8, 4)], ids=["2x4", "8x4"], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
+    ids=["line"],
+    indirect=True,
+)
+@pytest.mark.parametrize("q_chunk_size", [32], ids=lambda q: f"q{q}")
+@pytest.mark.parametrize("valid_per_iter", ROTATED_VALID_LISTS, ids=ROTATED_VALID_IDS)
+@pytest.mark.timeout(0)
+def test_mla_chunked_prefill_rotated_partial(request, mesh_device, q_chunk_size, valid_per_iter, device_params):
+    """N-iter KV-pad-aware rotation: per-iteration valid token counts drive which
+    iteration(s) are padded; rotation is exercised whenever a prefix lands mid-slab.
+
+    Exercises ttMLA.forward's chunked path end-to-end: update_padded_kv_cache (per-chip write),
+    rotary_embedding_indexed (whole-cache cos/sin), and ring_mla (latent-V streaming) with
+    kv_actual_isl rotation. wkv_b2 is applied post-attention inside _chunked_attn.
+    """
+    config, weights = request.getfixturevalue("random_weights")
+
+    sp_axis = 0
+    tp_axis = 1
+    is_balanced = False
+    topology = ttnn.Topology.Linear
+
+    mesh_shape = list(mesh_device.shape)
+    sp = mesh_shape[sp_axis]
+
+    # Fixed scope for this rotation test.
+    chunk_size_global = 5120
+    chunk_local = chunk_size_global // sp  # 2560
+    tile = ttnn.TILE_SIZE
+
+    # Validate the parametrization against the rope helper's supported regime and
+    # derive the cumulative kv_actual_isl entering each iteration.
+    kv_actuals = []
+    prefix = 0
+    for v in valid_per_iter:
+        assert (
+            v % tile == 0 and 0 < v <= chunk_size_global
+        ), f"valid count {v} must be tile-aligned and <= {chunk_size_global}"
+        assert prefix % tile == 0, f"kv_actual {prefix} must be tile-aligned"
+        kv_actuals.append(prefix)
+        prefix += v
+    valid_total = sum(valid_per_iter)
+    # Cache must hold the highest (kv_actual + chunk_size_global) window; round up
+    # to slab granularity. At least 2 slabs (the documented MLA rotation scope).
+    needed = max(ka + chunk_size_global for ka in kv_actuals)
+    seq_len_cache = max(
+        chunk_size_global * 2, ((needed + chunk_size_global - 1) // chunk_size_global) * chunk_size_global
+    )
+    config.max_seq_len = seq_len_cache
+
+    logger.info(
+        f"Rotated chunked prefill: sp={sp}, chunk_size_global={chunk_size_global}, "
+        f"valid_per_iter={valid_per_iter}, kv_actuals={kv_actuals}, valid_total={valid_total}, "
+        f"seq_len_cache={seq_len_cache}, q_chunk_size={q_chunk_size}"
+    )
+
+    # Reference: torch MLA forward over the VALID cumulative prefix (length valid_total).
+    mla_ref = create_mla_reference(
+        config=config,
+        state_dict={"model.layers.0.self_attn." + k: v for k, v in weights.items()},
+        layer_idx=0,
+        module_path="model.layers.0.self_attn",
+    )
+    mla_ref = mla_ref.eval().to(torch.bfloat16)
+
+    torch.manual_seed(42)
+    hidden_states_valid = torch.randn(1, valid_total, config.hidden_size).to(torch.bfloat16)
+    position_ids = torch.arange(valid_total, dtype=torch.long).unsqueeze(0)
+
+    ref_cache = DynamicCache()
+    with torch.no_grad():
+        ref_output, _, _ = mla_ref(
+            hidden_states=hidden_states_valid,
+            position_ids=position_ids,
+            past_key_value=ref_cache,
+            use_cache=True,
+        )
+    # ref_output: [1, valid_total, hidden_size]
+
+    mla_tt = ttMLA(
+        config,
+        weights,
+        mesh_device,
+        layer_idx=0,
+        seq_len=seq_len_cache,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        is_balanced=is_balanced,
+        topology=topology,
+    )
+    rope_setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=is_balanced)
+
+    kvpe_dim = config.qk_rope_head_dim + config.kv_lora_rank
+    tt_kvpe_cache = init_kvpe_cache(
+        kvpe_cache_head_dim=kvpe_dim,
+        mesh_device=mesh_device,
+        seq_len=seq_len_cache,
+        mesh_shape=mesh_shape,
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=1,
+    )
+
+    hidden_shard_dims = [None, None]
+    hidden_shard_dims[tp_axis] = -1
+    hidden_shard_dims[sp_axis] = -2
+
+    out_concat_dims = [None, None]
+    out_concat_dims[tp_axis] = -1
+    out_concat_dims[sp_axis] = -2
+
+    def _to_tt_hidden(host_tensor):
+        # host_tensor: [1, 1, chunk_size_global, hidden_size] in chip-concat order
+        # (first chunk_local rows → chip 0, next chunk_local rows → chip 1).
+        return ttnn.from_torch(
+            host_tensor,
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=hidden_shard_dims
+            ),
+        )
+
+    # Indexed rotated path: build the whole-cache cos/sin ONCE (block-cyclic-reordered keyed by the
+    # per-chip chunk, then SP-sharded). MLA.forward's _apply_rope feeds these to
+    # rotary_embedding_indexed, which derives each chunk's per-chip shard offset on-device from
+    # kv_actual_global -- so the same tensors are reused for every iteration and only
+    # kv_actual_isl changes.
+    indexed_rope = rope_setup.get_rope_tensors_indexed(
+        cache_seq_len_global=seq_len_cache, chunk_size_global=chunk_size_global
+    )
+    mesh_device.enable_program_cache()
+
+    # Accumulated natural-order output across all iterations, filled per iter by
+    # un-rotating each chunk's valid rows back to their global positions.
+    full_out_natural = torch.zeros(1, 1, valid_total, config.hidden_size, dtype=torch.bfloat16)
+
+    for it, (kv_actual, valid) in enumerate(zip(kv_actuals, valid_per_iter)):
+        valid_end = kv_actual + valid  # exclusive global position of last valid new token + 1
+
+        # Per chip-local row (chip-concat order: chip 0 rows then chip 1 rows),
+        # the global position it carries after the server rotation.
+        positions = _rotated_chip_positions(kv_actual, sp, chunk_local)
+        flat_positions = [positions[c][r] for c in range(sp) for r in range(chunk_local)]  # len chunk_size_global
+
+        # Input: gather each row's hidden state from its global position; rows whose
+        # position is >= valid_end are logical pad → zeros (don't-care, masked out).
+        gather_idx = torch.tensor([min(gp, valid_total - 1) for gp in flat_positions], dtype=torch.long)
+        chunk_in = hidden_states_valid[0, gather_idx, :].clone()  # [chunk_size_global, hidden]
+        pad_mask = torch.tensor([gp >= valid_end for gp in flat_positions])
+        chunk_in[pad_mask] = 0.0
+        iter_h = chunk_in.unsqueeze(0).unsqueeze(0)  # [1, 1, chunk_size_global, hidden]
+
+        tt_iter_h = _to_tt_hidden(iter_h)
+
+        tt_iter_out = mla_tt.forward(
+            hidden_states=tt_iter_h,
+            rope_tensors=indexed_rope,
+            kvpe_cache=tt_kvpe_cache,
+            kv_actual_isl=kv_actual,
+            num_cache_layers=1,
+            chunked_q_chunk_size=q_chunk_size,
+        )
+
+        out_host = ttnn.to_torch(
+            tt_iter_out,
+            mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=out_concat_dims, mesh_shape=mesh_device.shape),
+        ).to(torch.bfloat16)
+
+        # Un-rotate: output row (c*chunk_local + r) holds global position flat_positions[row].
+        # Scatter the valid rows into natural order.
+        out_flat = out_host[0, 0]  # [chunk_size_global, hidden]
+        valid_pairs = [(row, gp) for row, gp in enumerate(flat_positions) if gp < valid_end]
+        src_rows = torch.tensor([row for row, _ in valid_pairs], dtype=torch.long)
+        dst_pos = torch.tensor([gp for _, gp in valid_pairs], dtype=torch.long)
+        full_out_natural[0, 0, dst_pos, :] = out_flat[src_rows, :]
+
+        iter_natural = full_out_natural[:, :, kv_actual:valid_end, :]
+        _, msg = assert_with_pcc(
+            ref_output[:, kv_actual:valid_end, :].unsqueeze(0),
+            iter_natural,
+            0.98,
+        )
+        rot = "rotated" if kv_actual % chunk_size_global != 0 else "aligned"  # mid-slab (any slab) => rotated
+        logger.info(f"  iter {it} (valid {kv_actual}..{valid_end - 1}, kv_actual={kv_actual}, {rot}): PCC {msg}")
+
+        ttnn.synchronize_device(mesh_device)
+        ttnn.distributed_context_barrier()
+
+    # Full assembled-prefix correctness across all iterations.
+    _, msg = assert_with_pcc(ref_output.unsqueeze(0), full_out_natural, 0.98)
+    logger.info(f"  full prefix (0..{valid_total - 1}) output PCC {msg}")
+    logger.success(f"✓ Rotated chunked prefill test passed (valid_per_iter={valid_per_iter})")
+
+
+# sp x tp
+@pytest.mark.parametrize(
+    "mesh_device",
+    [(8, 4), (2, 4)],
+    ids=["8x4", "2x4"],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
+    ids=["line"],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "seq_len", [8192, 10 * 1024, 25 * 1024, 50 * 1024], ids=["seq8k", "seq10k", "seq25k", "seq50k"]
+)
+@pytest.mark.parametrize("num_chunks", [2, 4, 5, 10], ids=lambda n: f"N{n}")
+@pytest.mark.parametrize("num_users", [2], ids=lambda u: f"U{u}")
+@pytest.mark.timeout(0)
+def test_mla_chunked_prefill_multi_user(
+    request,
+    mesh_device,
+    seq_len,
+    num_chunks,
+    num_users,
+    device_params,
+):
+    """
+    Multi-user chunked-prefill correctness for MLA.
+
+    Allocates one shared KVPE cache sized for N users (user-major layout:
+    slot = user_id * num_layers + layer_idx, num_layers=1 here). For each
+    chunk, interleaves a prefill call per user into its own slot via
+    cache_user_id + num_cache_layers, then asserts:
+      - per-user, per-chunk output PCC against that user's own reference
+      - each user's cache slot PCC against that user's reference KVPE
+
+    Cross-user contamination would show up as a PCC drop for one of the users.
+    Chunks are chunk-aligned, so the unified chunked path runs with
+    kv_actual_isl = chunk_start (the degenerate, non-rotated case of the rotation path).
+    """
+    config, weights = request.getfixturevalue("random_weights")
+
+    sp_axis = 0
+    tp_axis = 1
+    is_balanced = False
+    topology = ttnn.Topology.Linear
+    num_cache_layers = 1  # one layer in this test; cache batch dim = num_users * 1
+
+    mesh_shape = list(mesh_device.shape)
+    sp = mesh_shape[sp_axis]
+
+    chunk_size = seq_len // num_chunks
+    if seq_len % num_chunks != 0 or chunk_size % (ttnn.TILE_SIZE * sp) != 0:
+        pytest.skip(
+            f"chunked-prefill alignment: seq_len={seq_len}, num_chunks={num_chunks}, sp={sp} "
+            f"requires chunk_size % (TILE_SIZE*sp) == 0 (got chunk_size={chunk_size})"
+        )
+
+    config.max_seq_len = seq_len
+
+    logger.info(
+        f"Multi-user chunked prefill: num_users={num_users} seq_len={seq_len} "
+        f"num_chunks={num_chunks} chunk_size={chunk_size} sp={sp} tp={mesh_shape[tp_axis]}"
+    )
+
+    # Reference: one MLA module (weights are shared), run independently per user.
+    mla_ref = create_mla_reference(
+        config=config,
+        state_dict={"model.layers.0.self_attn." + k: v for k, v in weights.items()},
+        layer_idx=0,
+        module_path="model.layers.0.self_attn",
+    )
+    mla_ref = mla_ref.eval().to(torch.bfloat16)
+
+    torch.manual_seed(42)
+    hidden_states_per_user = [torch.randn(1, seq_len, config.hidden_size).to(torch.bfloat16) for _ in range(num_users)]
+    position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
+
+    ref_outputs = []
+    ref_kvpes = []
+    for u in range(num_users):
+        ref_cache = DynamicCache()
+        with torch.no_grad():
+            ref_output, _, ref_cache = mla_ref(
+                hidden_states=hidden_states_per_user[u],
+                position_ids=position_ids,
+                past_key_value=ref_cache,
+                use_cache=True,
+            )
+        ref_outputs.append(ref_output)
+        ref_kvpes.append(ref_cache.key_cache[0])
+
+    # TT MLA + rope + shared multi-user cache.
+    mla_tt = ttMLA(
+        config,
+        weights,
+        mesh_device,
+        layer_idx=0,
+        seq_len=seq_len,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        is_balanced=is_balanced,
+        topology=topology,
+    )
+    rope_setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=is_balanced)
+
+    kvpe_dim = config.qk_rope_head_dim + config.kv_lora_rank
+    tt_kvpe_cache = init_kvpe_cache(
+        kvpe_cache_head_dim=kvpe_dim,
+        mesh_device=mesh_device,
+        seq_len=seq_len,
+        mesh_shape=mesh_shape,
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=num_cache_layers,
+        num_users=num_users,
+    )
+    assert (
+        tt_kvpe_cache.shape[0] == num_users * num_cache_layers
+    ), f"expected cache batch dim {num_users * num_cache_layers}, got {tt_kvpe_cache.shape[0]}"
+
+    hidden_shard_dims = [None, None]
+    hidden_shard_dims[tp_axis] = -1
+    hidden_shard_dims[sp_axis] = -2
+
+    out_concat_dims = [None, None]
+    out_concat_dims[tp_axis] = -1
+    out_concat_dims[sp_axis] = -2
+
+    # Unified chunked path: build whole-cache indexed cos/sin ONCE; chunk-aligned chunks pass
+    # kv_actual_isl = chunk_start (rotation degenerates to natural order).
+    indexed_rope = rope_setup.get_rope_tensors_indexed(cache_seq_len_global=seq_len, chunk_size_global=chunk_size)
+    mesh_device.enable_program_cache()
+
+    # per_user_chunk_outputs[u] is the list of chunk outputs for user u.
+    per_user_chunk_outputs = [[] for _ in range(num_users)]
+
+    for c in range(num_chunks):
+        chunk_start = c * chunk_size
+        chunk_end = chunk_start + chunk_size
+
+        # Interleave users at the same chunk position. Each user reads/writes only
+        # its own slot via cache_user_id.
+        for u in range(num_users):
+            chunk_h = hidden_states_per_user[u][:, chunk_start:chunk_end, :].unsqueeze(0)
+            tt_chunk_h = ttnn.from_torch(
+                chunk_h,
+                device=mesh_device,
+                dtype=ttnn.bfloat16,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ShardTensor2dMesh(
+                    mesh_device, mesh_shape=tuple(mesh_device.shape), dims=hidden_shard_dims
+                ),
+            )
+
+            tt_chunk_out = mla_tt.forward(
+                hidden_states=tt_chunk_h,
+                rope_tensors=indexed_rope,
+                kvpe_cache=tt_kvpe_cache,
+                kv_actual_isl=chunk_start,
+                cache_user_id=u,
+                num_cache_layers=num_cache_layers,
+            )
+
+            out_host = ttnn.to_torch(
+                tt_chunk_out,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(
+                    mesh_device, dims=out_concat_dims, mesh_shape=mesh_device.shape
+                ),
+            ).to(torch.bfloat16)
+            per_user_chunk_outputs[u].append(out_host)
+
+            _, msg = assert_with_pcc(
+                ref_outputs[u][:, chunk_start:chunk_end, :].unsqueeze(0),
+                out_host,
+                0.98,
+            )
+            logger.info(f"  user {u} chunk {c}: per-chunk output PCC {msg}")
+
+    ttnn.synchronize_device(mesh_device)
+    ttnn.distributed_context_barrier()
+
+    # Concatenated per-user output PCC.
+    for u in range(num_users):
+        full = torch.cat(per_user_chunk_outputs[u], dim=2)
+        _, pcc = assert_with_pcc(ref_outputs[u].unsqueeze(0), full, 0.98)
+        logger.info(f"User {u} full output PCC: {pcc}")
+
+    # Gather the full cache once and slice per user.
+    cache_stacked = ttnn.to_torch(
+        tt_kvpe_cache,
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
+    ).to(torch.bfloat16)
+    # cache_stacked: [num_users * num_layers, tp, sp * seq_len_local, kvpe_dim]; pick one TP replica.
+    cache_stacked = cache_stacked[:, :1, :, :]
+
+    chunk_local = chunk_size // sp
+    kv_lora_rank = config.kv_lora_rank
+    for u in range(num_users):
+        slot = cache_stacked[u : u + 1, :, :, :]  # [1, 1, sp*seq_len_local, kvpe_dim]
+        # Merge chunked-interleaved SP layout back to global token order.
+        merged = slot.reshape(1, 1, sp, num_chunks, chunk_local, kvpe_dim)
+        merged = merged.permute(0, 1, 3, 2, 4, 5).reshape(1, 1, seq_len, kvpe_dim)
+        _, kv_pcc = assert_with_pcc(ref_kvpes[u][:, :, :, :kv_lora_rank], merged[:, :, :, :kv_lora_rank], 0.99)
+        logger.info(f"User {u} cache KV part PCC: {kv_pcc}")
+        _, pe_pcc = assert_with_pcc(ref_kvpes[u][:, :, :, kv_lora_rank:], merged[:, :, :, kv_lora_rank:], 0.99)
+        logger.info(f"User {u} cache PE part PCC: {pe_pcc}")
+
+    logger.success(f"✓ Multi-user chunked prefill (U={num_users}, N={num_chunks}) test passed")
+
+
+@pytest.mark.parametrize(
+    "mesh_device",
+    [(2, 4)],
+    ids=["2x4"],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [
+        {
+            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
+            "worker_l1_size": ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE if is_blackhole() else 1344544,
+        },
+    ],
+    ids=["line"],
+    indirect=True,
+)
+def test_kvpe_cache_multi_user_slot_indexing(mesh_device, device_params):
+    """
+    Unit test for the user-major slot indexing of init_kvpe_cache +
+    ttnn.kv_cache.fill_cache_for_user_.
+
+    Writes a constant V = (layer_idx + 1) * (user_id + 1) into every slot
+    (batch_index = user_id * num_layers + layer_idx, the user-major layout),
+    plus a +0.5 offset on user 2's slots so each slot has a unique value (no
+    aliasing between (1,2) and (2,1) of the bare product). Then reads the
+    cache back to host and checks each slot contains its V.
+    Confirms:
+      - the flat slot index plumbs through fill_cache_for_user_ → cache buffer
+      - no slot bleeds into a neighbor (each (user, layer) lands on its own row)
+
+    Values (1-indexed in description, 0-indexed in code):
+      user 1, layer 1 → 1.0   user 2, layer 1 → 2.5
+      user 1, layer 2 → 2.0   user 2, layer 2 → 4.5
+      user 1, layer 3 → 3.0   user 2, layer 3 → 6.5
+    """
+    sp_axis = 0
+    tp_axis = 1
+    num_users = 2
+    num_layers = 3
+    seq_len = 512
+    kvpe_dim = 64 + 512  # qk_rope_head_dim + kv_lora_rank — both multiples of TILE_SIZE
+
+    mesh_shape = list(mesh_device.shape)
+    sp = mesh_shape[sp_axis]
+    seq_len_local = seq_len // sp
+    assert seq_len_local % ttnn.TILE_SIZE == 0, f"seq_len_local {seq_len_local} must be tile-aligned"
+
+    tt_cache = init_kvpe_cache(
+        kvpe_cache_head_dim=kvpe_dim,
+        mesh_device=mesh_device,
+        seq_len=seq_len,
+        mesh_shape=mesh_shape,
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=num_layers,
+        num_users=num_users,
+    )
+    assert (
+        tt_cache.shape[0] == num_users * num_layers
+    ), f"cache batch dim {tt_cache.shape[0]} != num_users*num_layers ({num_users * num_layers})"
+
+    # Write a constant per slot. User 2 (user_id == 1) gets a +0.5 offset so
+    # the otherwise-commutative product doesn't alias (u=0,l=1) with (u=1,l=0).
+    expected = {}
+    for user_id in range(num_users):
+        for layer_idx in range(num_layers):
+            slot_idx = user_id * num_layers + layer_idx
+            V = (layer_idx + 1) * (user_id + 1) + (0.5 if user_id == 1 else 0.0)
+            expected[slot_idx] = (user_id, layer_idx, V)
+
+            input_torch = torch.full((1, 1, seq_len_local, kvpe_dim), float(V), dtype=torch.bfloat16)
+            tt_input = ttnn.from_torch(
+                input_torch,
+                device=mesh_device,
+                dtype=ttnn.bfloat8_b,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                layout=ttnn.TILE_LAYOUT,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+            )
+            ttnn.kv_cache.fill_cache_for_user_(tt_cache, tt_input, slot_idx)
+            logger.info(f"  wrote slot {slot_idx} (user={user_id}, layer={layer_idx}) = {V}")
+
+    ttnn.synchronize_device(mesh_device)
+
+    # Read back. ConcatMesh2dToTensor concats SP along seq (dim=2) and TP along head (dim=1);
+    # cache is TP-replicated so all TP shards carry the same data — pick TP shard 0.
+    cache_host = ttnn.to_torch(
+        tt_cache,
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
+    ).to(torch.float32)
+    cache_host = cache_host[:, :1, :, :]
+    assert cache_host.shape == (
+        num_users * num_layers,
+        1,
+        seq_len,
+        kvpe_dim,
+    ), f"unexpected gathered cache shape {cache_host.shape}"
+
+    failures = []
+    for slot_idx, (user_id, layer_idx, V) in expected.items():
+        slot = cache_host[slot_idx]
+        slot_min = slot.min().item()
+        slot_max = slot.max().item()
+        slot_mean = slot.mean().item()
+        ok = abs(slot_min - V) < 1e-3 and abs(slot_max - V) < 1e-3
+        marker = "✓" if ok else "✗"
+        logger.info(
+            f"  {marker} slot {slot_idx} (user={user_id}, layer={layer_idx}): "
+            f"expected {V}, got min={slot_min} max={slot_max} mean={slot_mean:.4f}"
+        )
+        if not ok:
+            failures.append(
+                f"slot {slot_idx} (user={user_id}, layer={layer_idx}): expected {V}, "
+                f"got min={slot_min} max={slot_max}"
+            )
+
+    assert not failures, "Slot indexing mismatch:\n  " + "\n  ".join(failures)
+    logger.success(f"✓ Multi-user KVPE cache slot indexing verified (U={num_users}, L={num_layers})")
