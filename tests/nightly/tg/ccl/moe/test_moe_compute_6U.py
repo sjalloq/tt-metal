@@ -2180,10 +2180,12 @@ def run_moe_compute_test(
 )
 @pytest.mark.parametrize("device_params", [MOE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 16), (1, 16))], indirect=["mesh_device"])
+# enable_trace innermost so a model's trace variants run back-to-back and the second hits the
+# host_data_cache (single-entry, evicted on every miss).
+@pytest.mark.parametrize("model_cfg, test_mode, has_bias, experts_per_device, activation_type", MODELS_1x16)
 @pytest.mark.parametrize(
     "enable_trace", [pytest.param(False, id="disable_trace"), pytest.param(True, id="enable_trace")]
 )
-@pytest.mark.parametrize("model_cfg, test_mode, has_bias, experts_per_device, activation_type", MODELS_1x16)
 def test_moe_compute_1x16(
     mesh_device,
     mesh_shape,
@@ -2270,10 +2272,12 @@ def test_moe_compute_bh_lb_1x8(
 )
 @pytest.mark.parametrize("device_params", [MOE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 8), (1, 8))], indirect=["mesh_device"])
+# enable_trace innermost so a model's trace variants run back-to-back and the second hits the
+# host_data_cache (single-entry, evicted on every miss).
+@pytest.mark.parametrize("model_cfg, test_mode, has_bias, experts_per_device, activation_type", MODELS_1x8)
 @pytest.mark.parametrize(
     "enable_trace", [pytest.param(False, id="disable_trace"), pytest.param(True, id="enable_trace")]
 )
-@pytest.mark.parametrize("model_cfg, test_mode, has_bias, experts_per_device, activation_type", MODELS_1x8)
 def test_moe_compute_1x8(
     mesh_device,
     mesh_shape,
