@@ -74,9 +74,10 @@ inline void _llk_unpack_tilize_mop_config_(const std::uint32_t buf_desc_id, cons
  *        stored in the buffer descriptor table, values = 0 - 16
  * @param full_ct_dim: Number of tiles in a row of the input tensor. Input tensor is row-major format. R_DIM not implemented yet.
  * @param block_ct_dim: Number of tiles unpacked per MOP invocation (MOP inner loop length).
- * @pre On the math thread, pair with @ref _llk_math_eltwise_unary_datacopy_init_ (T1; tilize moves the tilized SrcA tile to dest); on the pack thread, pair with
- *      @ref _llk_pack_init_ (T2).
- * @post @ref _llk_unpack_tilize_ is the matching execute call on this thread.
+ * @note On the math thread, pair with @ref _llk_math_eltwise_unary_datacopy_init_ (T1; tilize moves the tilized SrcA tile to dest); on the pack thread, pair
+ * with
+ *       @ref _llk_pack_init_ (T2).
+ * @note @ref _llk_unpack_tilize_ is the matching execute call on this thread.
  */
 template <std::uint32_t UNP_SEL, bool IS_32b_DEST_EN, std::uint32_t C_DIM_FACES>
 inline void _llk_unpack_tilize_init_(const std::uint32_t buf_desc_id, const std::uint32_t full_ct_dim, const std::uint32_t block_ct_dim)
@@ -109,7 +110,7 @@ inline void _llk_unpack_tilize_init_(const std::uint32_t buf_desc_id, const std:
  *
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B/UNP_DEST>
  * @param l1_tile_idx: Index into the L1 buffer for a tile.
- * @pre @ref _llk_unpack_tilize_init_ must be called first to program the MOP.
+ * @note Call @ref _llk_unpack_tilize_init_ with matching template args before this function.
  */
 template <std::uint32_t UNP_SEL>
 inline void _llk_unpack_tilize_(const std::uint32_t l1_tile_idx)
@@ -172,9 +173,9 @@ inline void _llk_unpack_tilize_block_mop_config_(const std::uint32_t buf_desc_id
  * @tparam C_DIM_FACES: Number of face columns per tile (2 for standard 32x32 tiles).
  * @tparam NUM_FACES: Number of faces per tile (4 for 32x32 tiles).
  * @param buf_desc_id: The buffer descriptor ID, values = 0 - 16
- * @pre Caller must ensure BLOCK_RT_DIM * BLOCK_CT_DIM <= dest_size_in_tiles, since all tiles
- *      in the block are accumulated in DEST across rows before a single section_done is issued.
- * @post @ref _llk_unpack_tilize_block_ is the matching execute call on this thread.
+ * @note Caller must ensure BLOCK_RT_DIM * BLOCK_CT_DIM <= dest_size_in_tiles, since all tiles
+ *       in the block are accumulated in DEST across rows before a single section_done is issued.
+ * @note @ref _llk_unpack_tilize_block_ is the matching execute call on this thread.
  */
 template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM, std::uint32_t C_DIM_FACES, std::uint32_t NUM_FACES>
 inline void _llk_unpack_tilize_block_init_(const std::uint32_t buf_desc_id)
@@ -203,7 +204,7 @@ inline void _llk_unpack_tilize_block_init_(const std::uint32_t buf_desc_id)
  *
  * @param l1_face_idx: Face-level index into the L1 buffer for the start of this tile row.
  * @param dest_tile_idx: Tile index within DEST for the first tile of this row.
- * @pre @ref _llk_unpack_tilize_block_init_ must be called first to program the MOP.
+ * @note Call @ref _llk_unpack_tilize_block_init_ with matching template args before this function.
  */
 inline void _llk_unpack_tilize_block_(const std::uint32_t l1_face_idx, const std::uint32_t dest_tile_idx)
 {
@@ -261,7 +262,7 @@ inline void _llk_unpack_tilize_strided_mop_config_(const std::uint32_t buf_desc_
  * @tparam C_DIM_FACES: Number of faces in c_dim = number of tiles in c_dim * faces in c_dim per tile.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 0 - 16
- * @post @ref _llk_unpack_tilize_strided_ is the matching execute call on this thread.
+ * @note @ref _llk_unpack_tilize_strided_ is the matching execute call on this thread.
  */
 template <std::uint32_t UNP_SEL, bool IS_32b_DEST_EN, std::uint32_t FULL_CT_DIM, std::uint32_t C_DIM_FACES>
 inline void _llk_unpack_tilize_strided_init_(const std::uint32_t buf_desc_id)
@@ -291,7 +292,7 @@ inline void _llk_unpack_tilize_strided_init_(const std::uint32_t buf_desc_id)
  * @tparam C_DIM_FACES: Number of faces in c_dim = number of tiles in c_dim * faces in c_dim per tile.
  * @param tile_shape: xyz dimensions of the tile.
  * @param l1_tile_idx: c_dim index of the tile in L1.
- * @pre @ref _llk_unpack_tilize_strided_init_ must be called first to program the MOP.
+ * @note Call @ref _llk_unpack_tilize_strided_init_ with matching template args before this function.
  */
 template <std::uint32_t UNP_SEL, std::uint32_t FULL_CT_DIM, bool IS_32b_DEST_EN, std::uint32_t C_DIM_FACES>
 inline void _llk_unpack_tilize_strided_(const TileShape& tile_shape, const std::uint32_t l1_tile_idx)
@@ -395,7 +396,7 @@ inline void _llk_unpack_tilize_strided_mop_config_small_faces_(const std::uint32
  * @tparam C_DIM_FACES: Number of faces in c_dim = number of tiles in c_dim * faces in c_dim per tile.
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  *        stored in the buffer descriptor table, values = 0 - 16
- * @post @ref _llk_unpack_tilize_strided_small_faces_ is the matching execute call on this thread.
+ * @note @ref _llk_unpack_tilize_strided_small_faces_ is the matching execute call on this thread.
  */
 template <std::uint32_t UNP_SEL, bool IS_32b_DEST_EN, std::uint32_t FULL_CT_DIM, std::uint32_t ROWS_READ, std::uint32_t C_DIM_FACES>
 inline void _llk_unpack_tilize_strided_init_small_faces_(const std::uint32_t buf_desc_id)
@@ -412,7 +413,7 @@ inline void _llk_unpack_tilize_strided_init_small_faces_(const std::uint32_t buf
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B/UNP_DEST>
  * @tparam FULL_CT_DIM: Number of tiles in a row of the input tensor. Input tensor is row-major format. R_DIM not implemented yet.
  * @param tile_shape: xyz dimensions of the tile.
- * @pre @ref _llk_unpack_tilize_strided_init_small_faces_ must be called first to program the MOP.
+ * @note Call @ref _llk_unpack_tilize_strided_init_small_faces_ with matching template args before this function.
  */
 template <std::uint32_t UNP_SEL, std::uint32_t FULL_CT_DIM>
 inline void _llk_unpack_tilize_strided_small_faces_(const TileShape& tile_shape)
