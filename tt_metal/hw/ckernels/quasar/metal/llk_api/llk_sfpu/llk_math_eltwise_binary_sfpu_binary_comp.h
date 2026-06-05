@@ -42,6 +42,10 @@ template <bool APPROXIMATE, DataFormat DATA_FORMAT, int ITERATIONS = 8, bool SIG
 inline void llk_math_eltwise_binary_sfpu_gt_int(
     std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
     static_assert(DATA_FORMAT == DataFormat::Int32, "Quasar SFPU gt_int currently supports Int32 only");
+    LLK_ASSERT(
+        vector_mode == VectorMode::R || vector_mode == VectorMode::C || vector_mode == VectorMode::RC ||
+            vector_mode == VectorMode::None,
+        "Quasar SFPU gt_int only supports vector modes R, C, RC, None");
 
     constexpr std::uint32_t tile_stride = NUM_FACES * FACE_R_DIM;
     const std::uint32_t in0_offset = idst0 * tile_stride;

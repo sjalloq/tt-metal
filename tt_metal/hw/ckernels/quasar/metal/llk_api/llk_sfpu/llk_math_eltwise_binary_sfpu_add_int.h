@@ -32,6 +32,10 @@ inline void llk_math_eltwise_binary_sfpu_add_int_init() { _llk_math_eltwise_sfpu
 template <bool APPROXIMATE, int ITERATIONS, DataFormat DATA_FORMAT, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void llk_math_eltwise_binary_sfpu_add_int(
     std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+    LLK_ASSERT(
+        vector_mode == VectorMode::R || vector_mode == VectorMode::C || vector_mode == VectorMode::RC ||
+            vector_mode == VectorMode::None,
+        "Quasar SFPU add_int only supports vector modes R, C, RC, None");
     static_assert(DATA_FORMAT == DataFormat::Int32, "Quasar SFPU add_int currently supports Int32 only");
     constexpr std::uint32_t tile_stride = NUM_FACES * FACE_R_DIM;
     const std::uint32_t in0_offset = idst0 * tile_stride;
