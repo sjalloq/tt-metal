@@ -40,7 +40,11 @@ inline void llk_math_eltwise_ternary_sfpu_where_init() {
  */
 template <bool APPROXIMATE, [[maybe_unused]] DataFormat data_format>
 inline void llk_math_eltwise_ternary_sfpu_where(
-    std::uint32_t dst_index0, std::uint32_t dst_index1, stdd:uint32_t dst_index2, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+    std::uint32_t dst_index0,
+    std::uint32_t dst_index1,
+    std::uint32_t dst_index2,
+    std::uint32_t odst,
+    VectorMode vector_mode = VectorMode::RC) {
     _llk_math_eltwise_ternary_sfpu_params_(
         sfpu::calculate_where<APPROXIMATE, SFPU_ITERATIONS>, dst_index0, dst_index1, dst_index2, odst, vector_mode);
 }

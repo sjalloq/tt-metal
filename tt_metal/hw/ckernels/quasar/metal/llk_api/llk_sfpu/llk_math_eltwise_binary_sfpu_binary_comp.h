@@ -40,20 +40,20 @@ inline void llk_math_eltwise_binary_sfpu_gt_int_init() {
  */
 template <bool APPROXIMATE, DataFormat DATA_FORMAT, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void llk_math_eltwise_binary_sfpu_gt_int(
-    std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, int vector_mode = (int)VectorMode::RC) {
+    std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
     static_assert(DATA_FORMAT == DataFormat::Int32, "Quasar SFPU gt_int currently supports Int32 only");
 
-    constexpr int tile_stride = NUM_FACES * FACE_R_DIM;
-    const int in0_offset = static_cast<int>(idst0) * tile_stride;
-    const int in1_offset = static_cast<int>(idst1) * tile_stride;
-    const int out_offset = static_cast<int>(odst) * tile_stride;
+    constexpr std::uint32_t tile_stride = NUM_FACES * FACE_R_DIM;
+    const std::uint32_t in0_offset = idst0 * tile_stride;
+    const std::uint32_t in1_offset = idst1 * tile_stride;
+    const std::uint32_t out_offset = odst * tile_stride;
 
     _llk_math_eltwise_binary_sfpu_params_(
         ckernel::sfpu::calculate_binary_comp_int32<APPROXIMATE, ITERATIONS, SfpuType::gt, SIGN_MAGNITUDE_FORMAT>,
         in0_offset,
         in1_offset,
         out_offset,
-        static_cast<VectorMode>(vector_mode));
+        vector_mode);
 }
 
 }  // namespace ckernel

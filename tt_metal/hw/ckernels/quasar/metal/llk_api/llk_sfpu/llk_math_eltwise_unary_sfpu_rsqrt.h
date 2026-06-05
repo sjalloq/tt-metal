@@ -26,7 +26,7 @@ inline void llk_math_eltwise_unary_sfpu_rsqrt(std::uint32_t dst_index, VectorMod
     static_assert(is_fp32_dest_acc_en == false, "Non-default is_fp32_dest_acc_en (true) not supported in Quasar rsqrt");
     static_assert(FAST_APPROX == false, "Non-default FAST_APPROX (true) not supported in Quasar rsqrt");
     static_assert(legacy_compat == false, "Non-default legacy_compat (true) not supported in Quasar rsqrt");
-    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_rsqrt, dst_index, vector_mode, ITERATIONS);
+    _llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::calculate_rsqrt<ITERATIONS>, dst_index, vector_mode);
 }
 
 }  // namespace ckernel
