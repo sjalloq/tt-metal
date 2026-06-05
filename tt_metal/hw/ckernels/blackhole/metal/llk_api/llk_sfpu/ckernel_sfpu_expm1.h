@@ -151,7 +151,8 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
                 sfpi::vFloat abs_jm2 = sfpi::abs(jm2);
                 r = r * t + x;
                 // This will be -127 in the case of -NaN, otherwise 0 <= clamped <= 127.
-                sfpi::vInt clamped = sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::NearestEven);
+                sfpi::vInt clamped =
+                    sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag8>(abs_jm2, sfpi::RoundMode::NearestEven));
                 r += y;
                 // Handle special cases a * log2(e) <= -125 and a * log2(e) >= 129.
                 v_if(clamped >= 127) {
