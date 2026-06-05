@@ -12,6 +12,7 @@
 
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sdpa_streaming_qktv.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "api/compute/experimental/matmul_custom.h"
@@ -671,6 +672,91 @@ static inline void l1_acc_causal_col_mask(
 }
 
 /**
+ * Row-local mask stamping primitives for one Q row of a subblock. All column writes clamp to
+ * [0, mask_cols), so callers can pass raw (possibly out-of-range) diagonal columns directly.
+ */
+struct RowMaskStamper {
+    uint32_t mask_cb;
+    uint32_t out_cb;
+    uint32_t neginf_idx;
+    uint32_t row_offset;
+    uint32_t mask_cols;
+
+    // L1-accumulate diagonal tile `tile_idx` at column `col` (no-op if col out of range).
+    inline void stamp_tile_at(int32_t col, uint32_t tile_idx) const {
+        if (col >= 0 && static_cast<uint32_t>(col) < mask_cols) {
+            l1_acc_single_tile(mask_cb, tile_idx, out_cb, row_offset + static_cast<uint32_t>(col));
+        }
+    }
+    // Fill columns [0, end) with neginf.
+    inline void neginf_prefix(int32_t end) const {
+        if (end > 0) {
+            const uint32_t e = static_cast<uint32_t>(end) < mask_cols ? static_cast<uint32_t>(end) : mask_cols;
+            l1_acc_neginf_cols(mask_cb, out_cb, row_offset, 0, e, neginf_idx);
+        }
+    }
+    // Fill columns [start, mask_cols) with neginf (start <= 0 ⇒ whole row).
+    inline void neginf_suffix(int32_t start) const {
+        const uint32_t s =
+            start <= 0 ? 0u : (static_cast<uint32_t>(start) < mask_cols ? static_cast<uint32_t>(start) : mask_cols);
+        l1_acc_neginf_cols(mask_cb, out_cb, row_offset, s, mask_cols, neginf_idx);
+    }
+};
+
+// Stamp the leading (left) sliding-window edge for one Q row: neginf everything before the window,
+// then the diagonal edge tile(s). When the edge straddles two K tiles (leading_remainder != 0) the
+// previous tile carries the neginf run and both straddle tiles are stamped.
+template <uint32_t leading_base_tiles, uint32_t leading_remainder>
+static inline void stamp_sliding_leading_edge(
+    const RowMaskStamper& stamper,
+    int32_t q_pos,
+    uint32_t k_start_tile,
+    uint32_t sliding_leading_prev_idx,
+    uint32_t sliding_leading_idx) {
+    const int32_t leading_col = q_pos - static_cast<int32_t>(leading_base_tiles) - static_cast<int32_t>(k_start_tile);
+    if constexpr (leading_remainder == 0) {
+        // Window edge tile-aligned: single leading diagonal tile.
+        stamper.neginf_prefix(leading_col);
+        stamper.stamp_tile_at(leading_col, sliding_leading_idx);
+    } else {
+        // Window edge straddles two K tiles: prev tile carries the neginf run.
+        const int32_t leading_prev_col = leading_col - 1;
+        stamper.neginf_prefix(leading_prev_col);
+        stamper.stamp_tile_at(leading_prev_col, sliding_leading_prev_idx);
+        stamper.stamp_tile_at(leading_col, sliding_leading_idx);
+    }
+}
+
+// Stamp the trailing (right) sliding-window edge for one Q row (non-causal centered windows): the
+// diagonal edge tile(s) followed by neginf for everything past the window. When the edge straddles
+// into the next K tile (trailing_remainder != 0) both straddle tiles are stamped.
+template <uint32_t trailing_base_tiles, uint32_t trailing_remainder>
+static inline void stamp_sliding_trailing_edge(
+    const RowMaskStamper& stamper,
+    int32_t q_pos,
+    uint32_t k_start_tile,
+    uint32_t trailing_primary_idx,
+    uint32_t sliding_trailing_next_idx) {
+    const int32_t trailing_col = q_pos + static_cast<int32_t>(trailing_base_tiles) - static_cast<int32_t>(k_start_tile);
+    if constexpr (trailing_remainder == 0) {
+        // Window edge tile-aligned: single trailing diagonal tile.
+        if (trailing_col < 0) {
+            stamper.neginf_suffix(0);
+        } else if (static_cast<uint32_t>(trailing_col) < stamper.mask_cols) {
+            stamper.stamp_tile_at(trailing_col, trailing_primary_idx);
+            stamper.neginf_suffix(trailing_col + 1);
+        }
+    } else if (trailing_col < -1) {
+        stamper.neginf_suffix(0);
+    } else {
+        // Window edge straddles into the next K tile.
+        stamper.stamp_tile_at(trailing_col, trailing_primary_idx);
+        stamper.stamp_tile_at(trailing_col + 1, sliding_trailing_next_idx);
+        stamper.neginf_suffix(trailing_col + 2);
+    }
+}
+
+/**
  * Combined lightweight mask for streaming ring SDPA. Applies causal, partial, and padded masks.
  * KV-pad rotation reuses the causal path with a compile-time-selected Q row mapping.
  * Caller must set up copy_tile_to_dst_init_short and llk_pack_reconfig_l1_acc(1) before calling,
@@ -682,7 +768,8 @@ template <
     bool kv_pad_rotation_enabled = false,
     uint32_t kv_pad_q_local_padded_Nt = 0,
     uint32_t kv_pad_chunk_size_t = 0,
-    uint32_t kv_pad_kv_local_padded_Nt = 0>
+    uint32_t kv_pad_kv_local_padded_Nt = 0,
+    uint32_t sliding_window_size = 0>
 static void apply_lightweight_mask_streaming(
     uint32_t mask_cb,
     uint32_t out_cb,
@@ -694,9 +781,13 @@ static void apply_lightweight_mask_streaming(
     bool apply_causal,
     uint32_t neginf_idx,
     uint32_t causal_diag_idx,
+    uint32_t sliding_leading_prev_idx,
+    uint32_t sliding_leading_idx,
+    uint32_t sliding_trailing_next_idx,
     uint32_t q_start_tile,
     uint32_t k_start_tile,
     uint32_t active_Sk,
+    bool apply_sliding_window = false,
     uint32_t straddle_col = 0,
     uint32_t straddle_jump = 0,
     const KVPadRotationContext& kv_pad_rotation = {}) {
@@ -706,12 +797,22 @@ static void apply_lightweight_mask_streaming(
 
     // Caller-owned contract (see function comment): pack state for mask_cb is initialized
     // before entry via copy_tile_to_dst_init_short + llk_pack_reconfig_l1_acc(1).
+    // Per-row stamp geometry: floor division + remainder, distinct from the ceil-based loop
+    // bounds in SlidingWindowLoopGeometry (causal reach here is `window`, not `window - 1`).
+    constexpr bool has_sliding_window = sliding_window_size > 0;
+    constexpr uint32_t half_window = sliding_window_size / 2;
+    constexpr uint32_t leading_base_tiles =
+        has_sliding_window ? (is_causal_sdpa ? (sliding_window_size / TILE_HEIGHT) : (half_window / TILE_HEIGHT)) : 0;
+    constexpr uint32_t leading_remainder =
+        has_sliding_window ? (is_causal_sdpa ? (sliding_window_size % TILE_HEIGHT) : (half_window % TILE_HEIGHT)) : 0;
+    constexpr uint32_t trailing_base_tiles = has_sliding_window && !is_causal_sdpa ? (half_window / TILE_HEIGHT) : 0;
+    constexpr uint32_t trailing_remainder = has_sliding_window && !is_causal_sdpa ? (half_window % TILE_HEIGHT) : 0;
     for (uint32_t row = 0; row < sbh; row++) {
         uint32_t row_offset = (q_subblock * sbh + row) * num_cols;
 
-        // Causal mask: per-row diagonal + trailing neginf
-        if constexpr (is_causal_sdpa) {
-            if (apply_causal || kv_pad_rotation_enabled) {
+        // Causal / sliding mask: per-row diagonal stamps plus full-neginf regions.
+        if constexpr (is_causal_sdpa || has_sliding_window) {
+            if (apply_causal || apply_sliding_window || kv_pad_rotation_enabled) {
                 const uint32_t q_tile = q_subblock * sbh + row;
                 const uint32_t q_pos_u32 =
                     q_global_tile_for_mask_row<kv_pad_rotation_enabled>(q_tile, q_start_tile, kv_pad_rotation);
@@ -724,6 +825,15 @@ static void apply_lightweight_mask_streaming(
                 }
 
                 const int32_t q_pos = static_cast<int32_t>(q_pos_u32);
+                [[maybe_unused]] const RowMaskStamper stamper{mask_cb, out_cb, neginf_idx, row_offset, mask_cols};
+
+                if constexpr (has_sliding_window) {
+                    if (apply_sliding_window) {
+                        stamp_sliding_leading_edge<leading_base_tiles, leading_remainder>(
+                            stamper, q_pos, k_start_tile, sliding_leading_prev_idx, sliding_leading_idx);
+                    }
+                }
+
                 if constexpr (kv_pad_rotation_enabled) {
                     for (uint32_t col = 0; col < mask_cols; col++) {
                         const uint32_t local_k_tile = kv_pad_rotation.k_local_start_tile + col;
@@ -744,25 +854,33 @@ static void apply_lightweight_mask_streaming(
                     }
                 } else if (straddle_col == 0) {
                     // Fast path: K coords contiguous across cols.
-                    int32_t diag_col = q_pos - static_cast<int32_t>(k_start_tile);
-                    if (diag_col < 0) {
-                        l1_acc_neginf_cols(mask_cb, out_cb, row_offset, 0, mask_cols, neginf_idx);
-                    } else if (static_cast<uint32_t>(diag_col) < mask_cols) {
-                        l1_acc_single_tile(
-                            mask_cb, causal_diag_idx, out_cb, row_offset + static_cast<uint32_t>(diag_col));
-                        l1_acc_neginf_cols(
-                            mask_cb, out_cb, row_offset, static_cast<uint32_t>(diag_col) + 1, mask_cols, neginf_idx);
+                    if (apply_causal) {
+                        const int32_t diag_col = q_pos - static_cast<int32_t>(k_start_tile);
+                        if (diag_col < 0) {
+                            stamper.neginf_suffix(0);
+                        } else if (static_cast<uint32_t>(diag_col) < mask_cols) {
+                            stamper.stamp_tile_at(diag_col, causal_diag_idx);
+                            stamper.neginf_suffix(diag_col + 1);
+                        }
+                    } else if constexpr (has_sliding_window && !is_causal_sdpa) {
+                        if (apply_sliding_window) {
+                            // Trailing edge reuses causal_diag_idx for its primary diagonal tile.
+                            stamp_sliding_trailing_edge<trailing_base_tiles, trailing_remainder>(
+                                stamper, q_pos, k_start_tile, causal_diag_idx, sliding_trailing_next_idx);
+                        }
                     }
                 } else {
                     // Chunked-prefill straddle: K coord jumps by straddle_jump at col >= straddle_col
                     // (the K-chunk crosses a slab boundary). Evaluate per-col.
-                    for (uint32_t col = 0; col < mask_cols; col++) {
-                        int32_t k_pos = static_cast<int32_t>(k_start_tile) + static_cast<int32_t>(col);
-                        if (col >= straddle_col) {
-                            k_pos += static_cast<int32_t>(straddle_jump);
+                    if (apply_causal) {
+                        for (uint32_t col = 0; col < mask_cols; col++) {
+                            int32_t k_pos = static_cast<int32_t>(k_start_tile) + static_cast<int32_t>(col);
+                            if (col >= straddle_col) {
+                                k_pos += static_cast<int32_t>(straddle_jump);
+                            }
+                            l1_acc_causal_col_mask(
+                                mask_cb, out_cb, row_offset, col, q_pos, k_pos, neginf_idx, causal_diag_idx);
                         }
-                        l1_acc_causal_col_mask(
-                            mask_cb, out_cb, row_offset, col, q_pos, k_pos, neginf_idx, causal_diag_idx);
                     }
                 }
             }
@@ -832,7 +950,8 @@ template <
     uint32_t kv_pad_q_local_padded_Nt = 0,
     uint32_t kv_pad_chunk_size_t = 0,
     uint32_t kv_pad_kv_local_padded_Nt = 0,
-    uint32_t v_cb_physical_width_t = vDHt>
+    uint32_t v_cb_physical_width_t = vDHt,
+    uint32_t sliding_window_size = 0>
 static void sdpa_inner_loop_step(
     AccumulatorHalf& prev,
     AccumulatorHalf& cur,
@@ -850,6 +969,10 @@ static void sdpa_inner_loop_step(
     const uint32_t mask_k_start_tile = 0,
     const uint32_t neginf_idx = 0,
     const uint32_t causal_diag_idx = 0,
+    const uint32_t sliding_leading_prev_idx = 0,
+    const uint32_t sliding_leading_idx = 0,
+    const uint32_t sliding_trailing_next_idx = 0,
+    const bool apply_sliding_window = false,
     const uint32_t mask_straddle_col = 0,
     const uint32_t mask_straddle_jump = 0,
     const KVPadRotationContext& kv_pad_rotation = {}) {
@@ -942,9 +1065,9 @@ static void sdpa_inner_loop_step(
         // Lightweight mask stamp: L1-accumulate causal and/or padding masks onto cb_qkt_im
         // for this row group. Active for ring, causal non-ring, or non-causal padded with a
         // partial-tile mask (single-chip streaming partial-K case).
-        if constexpr (ring_mode || is_causal_sdpa || use_padded_mask) {
-            const bool should_apply_lightweight_mask =
-                kv_pad_rotation_enabled || (is_causal_sdpa && apply_causal) || (apply_mask && lw_partial_tile_idx > 0);
+        if constexpr (ring_mode || is_causal_sdpa || use_padded_mask || sliding_window_size > 0) {
+            const bool should_apply_lightweight_mask = kv_pad_rotation_enabled || (is_causal_sdpa && apply_causal) ||
+                                                       apply_sliding_window || (apply_mask && lw_partial_tile_idx > 0);
             if (should_apply_lightweight_mask) {
                 // MOP is configured for actual_sbw tiles (blocked matmul); mask needs 1 tile per pack.
                 configure_single_tile_pack(cb_qkt_im);
@@ -956,7 +1079,8 @@ static void sdpa_inner_loop_step(
                     kv_pad_rotation_enabled,
                     kv_pad_q_local_padded_Nt,
                     kv_pad_chunk_size_t,
-                    kv_pad_kv_local_padded_Nt>(
+                    kv_pad_kv_local_padded_Nt,
+                    sliding_window_size>(
                     cb_mask_in,
                     cb_qkt_im,
                     q_subblock,
@@ -967,9 +1091,13 @@ static void sdpa_inner_loop_step(
                     kv_pad_rotation_enabled || apply_causal,
                     neginf_idx,
                     causal_diag_idx,
+                    sliding_leading_prev_idx,
+                    sliding_leading_idx,
+                    sliding_trailing_next_idx,
                     mask_q_start_tile,
                     mask_k_start_tile,
                     kv_pad_rotation_enabled ? KT_stride : active_Sk,
+                    apply_sliding_window,
                     mask_straddle_col,
                     mask_straddle_jump,
                     kv_pad_rotation);
@@ -1374,6 +1502,7 @@ template <
     uint32_t cb_recip_scratch,
     uint32_t cb_normalized_out,
     uint32_t cb_mask_in,
+    uint32_t sliding_window_size = 0,
     bool is_causal_sdpa = false>
 void sdpa_standard_v2(
     const uint32_t q_chunks_per_core,
@@ -1392,6 +1521,11 @@ void sdpa_standard_v2(
     // use_padded_mask + is_causal_sdpa is handled at the host level (mutually exclusive).
     static_assert(
         !(use_padded_mask && is_causal_sdpa), "use_padded_mask and is_causal_sdpa are mutually exclusive in v2");
+    // K-loop bound geometry shared with the reader (see sliding_window_geometry.hpp).
+    using window_geom = SlidingWindowLoopGeometry<sliding_window_size, is_causal_sdpa, TILE_HEIGHT>;
+    constexpr bool has_sliding_window = window_geom::has_sliding_window;
+    constexpr uint32_t left_window_tiles = window_geom::left_window_tiles;
+    constexpr uint32_t right_window_tiles = window_geom::right_window_tiles;
 
     // Neginf tile is permanently fronted by the writer — wait once before any K-chunk loop.
     constexpr uint32_t padded_k_tiles_inner = (Sk_chunk_t - (Skt % Sk_chunk_t)) % Sk_chunk_t;
@@ -1422,13 +1556,14 @@ void sdpa_standard_v2(
         constexpr bool can_reduce_trigger_padded = (padded_k_tiles_inner > 0) && (last_chunk_Sk % padded_sbw == 0) &&
                                                    (last_chunk_Sk / padded_sbw > 1) && (last_chunk_Sk % 2 == 0);
 
-        // Causal-only: optional zigzag Q-chunk remap, per-Q diagonal K-chunk limit, and
-        // q_start_tile (the only causal-mask consumer downstream). Non-causal builds skip
-        // the whole block — q_chunk_local stays in-order, q_start_tile=0, k_loop_end=full.
+        // Optional zigzag Q-chunk remap plus per-Q K-chunk bounds. Causal uses the
+        // diagonal upper bound; sliding-window adds a lower bound and, for non-causal
+        // centered windows, an upper bound around the Q chunk.
         uint32_t q_chunk_local = local_q_start + q;
         uint32_t q_start_tile = 0;
+        uint32_t k_loop_start = 0;
         uint32_t k_loop_end = k_num_chunks;
-        if constexpr (is_causal_sdpa) {
+        if constexpr (is_causal_sdpa || has_sliding_window) {
             // Reader and writer apply the same remap; compute must agree or causal
             // masks and output positions desync. The mod is a no-op when the input is per-head
             // ([0, q_num_chunks)) and extracts the per-head q_chunk when it's a flat global index
@@ -1438,8 +1573,20 @@ void sdpa_standard_v2(
             // chunked-prefill shifts this via chunked_q_chunk_offset.
             const uint32_t q_chunk_global = q_chunk_local + chunked_q_chunk_offset;
             q_start_tile = q_chunk_global * Sq_chunk_t;
-            const uint32_t limit = (q_start_tile + Sq_chunk_t + Sk_chunk_t - 1) / Sk_chunk_t;
-            k_loop_end = limit < k_num_chunks ? limit : k_num_chunks;
+            if constexpr (is_causal_sdpa) {
+                const uint32_t limit = (q_start_tile + Sq_chunk_t + Sk_chunk_t - 1) / Sk_chunk_t;
+                k_loop_end = limit < k_num_chunks ? limit : k_num_chunks;
+            }
+            if constexpr (has_sliding_window) {
+                if (q_start_tile > left_window_tiles) {
+                    k_loop_start = (q_start_tile - left_window_tiles) / Sk_chunk_t;
+                }
+                if constexpr (!is_causal_sdpa) {
+                    const uint32_t limit =
+                        (q_start_tile + Sq_chunk_t + right_window_tiles + Sk_chunk_t - 1) / Sk_chunk_t;
+                    k_loop_end = limit < k_num_chunks ? limit : k_num_chunks;
+                }
+            }
         }
 
         auto call_step = [&](auto profiling_tag,
@@ -1451,7 +1598,8 @@ void sdpa_standard_v2(
                              bool apply_causal,
                              uint32_t k_start_tile,
                              bool apply_mask,
-                             uint32_t lw_partial_tile_idx) {
+                             uint32_t lw_partial_tile_idx,
+                             bool apply_sliding_window) {
             sdpa_inner_loop_step<
                 decltype(profiling_tag)::value,
                 Sq_chunk_t,
@@ -1476,7 +1624,14 @@ void sdpa_standard_v2(
                 cb_col_identity,
                 cb_recip_scratch,
                 cb_normalized_out,
-                cb_mask_in>(
+                cb_mask_in,
+                Sk_chunk_t,
+                false,
+                0,
+                0,
+                0,
+                vDHt,
+                sliding_window_size>(
                 prev,
                 cur,
                 is_last,
@@ -1492,15 +1647,20 @@ void sdpa_standard_v2(
                 q_start_tile,
                 k_start_tile,
                 lw_mask.neginf_tile_idx,
-                lw_mask.causal_diag_tile_idx);
+                lw_mask.causal_diag_tile_idx,
+                lw_mask.sliding_leading_prev_tile_idx,
+                lw_mask.sliding_leading_tile_idx,
+                lw_mask.sliding_trailing_next_tile_idx,
+                apply_sliding_window);
         };
 
-        for (uint32_t k_chunk = 0; k_chunk < k_loop_end; k_chunk++) {
-            bool is_first = (k_chunk == 0);
+        for (uint32_t k_chunk = k_loop_start; k_chunk < k_loop_end; k_chunk++) {
+            bool is_first = (k_chunk == k_loop_start);
             bool is_last = (k_chunk == k_loop_end - 1);
 
             // Padded path is non-causal only (use_padded_mask && is_causal_sdpa rejected by static_assert).
-            const bool is_padded = !is_causal_sdpa && is_last && (padded_k_tiles_inner > 0);
+            // With sliding-window loop narrowing, the loop's last chunk may not be the tensor's final K chunk.
+            const bool is_padded = !is_causal_sdpa && (k_chunk == k_num_chunks - 1) && (padded_k_tiles_inner > 0);
             uint32_t chunk_active_Sk = is_padded ? last_chunk_Sk : Sk_chunk_t;
             bool chunk_reduce_trigger = is_padded ? can_reduce_trigger_padded : can_reduce_trigger;
             uint32_t chunk_sbw = is_padded ? padded_sbw : full_sbw;
@@ -1515,18 +1675,33 @@ void sdpa_standard_v2(
             // - Non-causal partial: trailing fully-padded tiles → neginf via num_padded; partial
             //   boundary tile → vertical-bar mask tile via apply_mask + lw_partial_tile_idx.
             bool apply_partial_mask = false;
+            bool apply_sliding_mask = false;
+            bool apply_causal_mask = is_causal_sdpa;
             uint32_t target_active_Sk = chunk_active_Sk;
             if constexpr (use_padded_mask && !is_causal_sdpa) {
-                if (is_last && lw_mask.global_n_partial_col > 0) {
+                if (is_padded && lw_mask.global_n_partial_col > 0) {
                     target_active_Sk = Sk_chunk_t - lw_mask.global_n_padded_tiles;
                     apply_partial_mask = true;
+                }
+            }
+            if constexpr (has_sliding_window) {
+                const uint32_t k_start_tile = k_chunk * Sk_chunk_t;
+                const uint32_t trailing_range_end =
+                    is_causal_sdpa ? (q_start_tile + Sq_chunk_t) : (q_start_tile + Sq_chunk_t + right_window_tiles);
+                apply_sliding_mask = true;
+                if constexpr (is_causal_sdpa) {
+                    const uint32_t k_end_tile = k_start_tile + Sk_chunk_t;
+                    apply_causal_mask = (q_start_tile < k_end_tile) && ((q_start_tile + Sq_chunk_t) > k_start_tile);
+                }
+                if (is_last && trailing_range_end > k_start_tile) {
+                    const uint32_t window_active_Sk = trailing_range_end - k_start_tile;
+                    target_active_Sk = target_active_Sk < window_active_Sk ? target_active_Sk : window_active_Sk;
                 }
             } else if constexpr (is_causal_sdpa) {
                 if (is_last) {
                     target_active_Sk = q_start_tile + Sq_chunk_t - k_chunk * Sk_chunk_t;
                 }
             }
-            const bool apply_causal = is_causal_sdpa;
             if (target_active_Sk < chunk_active_Sk) {
                 chunk_active_Sk = target_active_Sk;
                 chunk_sbw = largest_factor_le(chunk_active_Sk, qkt_subblock_w);
@@ -1541,10 +1716,11 @@ void sdpa_standard_v2(
                 chunk_active_Sk,
                 chunk_reduce_trigger,
                 chunk_sbw,
-                apply_causal,
+                apply_causal_mask,
                 k_chunk * Sk_chunk_t,
                 apply_partial_mask,
-                apply_partial_mask ? lw_mask.global_n_partial_tile_idx : 0u);
+                apply_partial_mask ? lw_mask.global_n_partial_tile_idx : 0u,
+                apply_sliding_mask);
 
             // Post-iteration cleanup
             // prev.out and cb_exp_max_diff are already popped row-by-row inside salad_correct_row.
@@ -2054,6 +2230,10 @@ void sdpa_ring_v2(
                 step_k_start_tile,
                 lw_mask.neginf_tile_idx,
                 lw_mask.causal_diag_tile_idx,
+                0,      // sliding_leading_prev_idx (not used in ring)
+                0,      // sliding_leading_idx (not used in ring)
+                0,      // sliding_trailing_next_idx (not used in ring)
+                false,  // apply_sliding_window
                 step_straddle_col,
                 step_straddle_jump,
                 step_kv_pad_rotation);
