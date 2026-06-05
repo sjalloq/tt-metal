@@ -46,16 +46,16 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  */
 template <typename Callable, typename... Args>
 inline void _llk_math_eltwise_ternary_sfpu_params_(
-    CallableF&& sfpu_func,
+    Callable&& sfpu_func,
     std::uint32_t dst_index_in0,
     std::uint32_t dst_index_in1,
     std::uint32_t dst_index_in2,
     std::uint32_t dst_index_out,
     VectorMode vector_mode = VectorMode::RC,
-    ARGS&&... args)
+    Args&&... args)
 {
     _llk_math_eltwise_sfpu_start_(0);
     _llk_math_eltwise_sfpu_apply_vector_mode_(
-        std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<ARGS>(args)...);
+        std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<Args>(args)...);
     _llk_math_eltwise_sfpu_done_();
 }
