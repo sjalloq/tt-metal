@@ -51,7 +51,7 @@ struct __attribute__((packed, aligned(4))) DispatchCoreTelemetry {
     // Sub write, compute read (or perhaps all compute, but we
     // need to figure out if it will know when the program starts.
     // If so, we can maybe switch to a flag based bitmask)
-    uint8_t sub_device_work_count[MAX_SUB_DEVICES] = {0};
+    uint8_t is_sub_device_working[MAX_SUB_DEVICES] = {0};
 
     uint64_t current_timestamp = 0;  // Compute
 };

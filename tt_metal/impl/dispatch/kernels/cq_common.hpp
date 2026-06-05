@@ -42,9 +42,9 @@ FORCE_INLINE T round_up_pow2(T v, uint32_t pow2_size) {
 FORCE_INLINE
 uint32_t div_up(uint32_t n, uint32_t d) { return (n + d - 1) / d; }
 
-// Copy a datatype that can be divisible by uint32_t to L1 memory
+// Copy a datatype that can be divisible by uint32_t to L1 memory, ensuring no misaligned writes
 template <typename T>
-FORCE_INLINE volatile tt_l1_ptr T* write_to_l1(uint32_t dst_addr, const T& src_object) {
+FORCE_INLINE void write_to_l1(uint32_t dst_addr, const T& src_object) {
     static_assert(sizeof(T) % sizeof(uint32_t) == 0);
     auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
 
@@ -58,7 +58,6 @@ FORCE_INLINE volatile tt_l1_ptr T* write_to_l1(uint32_t dst_addr, const T& src_o
         }
         dst[i] = word;
     }
-    return reinterpret_cast<volatile tt_l1_ptr T*>(dst_addr);
 }
 
 FORCE_INLINE
