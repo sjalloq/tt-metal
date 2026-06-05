@@ -14,7 +14,9 @@ on:
           - mla
           - kv_cache_table
           - prefill_block
+          - prefill_block_determinism
           - prefill_transformer
+          - prefill_transformer_determinism
         default: 'all'
       platform:
         required: false
