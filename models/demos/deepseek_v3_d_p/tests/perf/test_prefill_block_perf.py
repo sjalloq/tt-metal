@@ -87,8 +87,8 @@ _TEST_PATH = "models/demos/deepseek_v3_d_p/tests/test_prefill_block_loop.py"
         ),
         (
             f"pytest {_TEST_PATH} -k 'fabric2d-mesh-2x4 and layer3 and gate_device and no_ref and isl_6k4'",
-            121_186_896,  # Recalibrated 2026-06-04 on bh_loudbox bh-lb-a10u16 via the perf wrapper.
-            "deepseek_v3_prefill_block",  # FABRIC_2D is ~8% slower than 1D baseline (111.7 ms).
+            75_467_194,  # Recalibrated 2026-06-05 on bh_loudbox bh-lb-02 (post-main-rebase): ~38% speedup from
+            "deepseek_v3_prefill_block",  # #45189 (unified_routed_expert_ffn), matching the fabric2d-mesh-8x4 layer3 recalibration.
             "deepseek_v3_prefill_block_2x4_layer3_moe_fabric2d",
             1,
             1,
