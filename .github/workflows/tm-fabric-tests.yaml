@@ -39,9 +39,9 @@ on:
         default: true
         type: boolean
       bh-runner-llmbox:
-        description: "Run tests on BH-LLMBox"
+        description: "Run tests on BH-LLMBox (disabled per MINFRA-742)"
         required: false
-        default: true
+        default: false
         type: boolean
       bh-runner-deskbox:
         description: "Run tests on BH-DeskBox"
@@ -141,7 +141,7 @@ jobs:
             run_wh_t3k="true"
             run_wh_6u="true"
             run_bh="true"
-            bh_llmbox="true"
+            bh_llmbox="false"  # disabled per MINFRA-742
             bh_deskbox="true"
             bh_loudbox="true"
             bh_p300="true"

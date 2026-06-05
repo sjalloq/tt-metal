@@ -36,8 +36,6 @@
   skus:
     bh_deskbox:
       timeout: 15
-    bh_llmbox:
-      timeout: 15
     bh_loudbox:
       timeout: 15
     bh_p300:
@@ -52,8 +50,6 @@
   cmd: pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly
   skus:
     bh_deskbox:
-      timeout: 60
-    bh_llmbox:
       timeout: 60
     bh_loudbox:
       timeout: 60
@@ -70,8 +66,6 @@
   cmd: pytest tests/nightly/blackhole/sdpa/ -svv
   skus:
     bh_deskbox:
-      timeout: 60
-    bh_llmbox:
       timeout: 60
     bh_loudbox:
       timeout: 60
@@ -107,8 +101,6 @@
   upload_fabric_data: true
   skus:
     bh_deskbox:
-      timeout: 15
-    bh_llmbox:
       timeout: 15
     bh_loudbox:
       timeout: 15
@@ -148,8 +140,6 @@
   skus:
     bh_deskbox:
       timeout: 20
-    bh_llmbox:
-      timeout: 20
     bh_loudbox:
       timeout: 20
     bh_p300:
@@ -181,8 +171,6 @@
   skus:
     bh_deskbox:
       timeout: 15
-    bh_llmbox:
-      timeout: 15
     bh_loudbox:
       timeout: 15
     bh_p300:
@@ -200,8 +188,6 @@
     # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
   skus:
     bh_deskbox:
-      timeout: 15
-    bh_llmbox:
       timeout: 15
     bh_loudbox:
       timeout: 15
@@ -228,8 +214,6 @@
   skus:
     bh_deskbox:
       timeout: 15
-    bh_llmbox:
-      timeout: 15
     bh_loudbox:
       timeout: 15
     bh_p300:
@@ -244,8 +228,6 @@
   cmd: pytest tests/ttnn/stress_tests/
   skus:
     bh_p150b_civ2:
-      timeout: 45
-    bh_llmbox:
       timeout: 45
   owner_id: U084DDYSWCW # Adrian Morrison
   team: ttnn
@@ -294,31 +276,6 @@
     bh_loudbox:
       timeout: 30
   owner_id: U09LK84G4TF # Nikola Milicevic
-  team: models
-
-- id: bh-qb-deepseek-prefill
-  name: bh_qb_DeepSeek_PREFILL
-  model-name: deepseek_prefill
-  cmd: |
-    pytest models/demos/deepseek_v3_d_p/tests/pcc/ -vvv --tb=short -k "not matmul_pcc and not perf-host-64" --timeout 1800
-    pytest models/demos/deepseek_v3_d_p/tests/cache/ -vvv --tb=short
-  skus:
-    bh_llmbox:
-      timeout: 10
-  owner_id: U08E1JCMAJF # Marko Bezulj
-  team: models
-
-- id: bh-qb-deepseek-prefill-op-tests
-  name: bh_qb_DeepSeek_PREFILL_OP_TESTS
-  model-name: deepseek_prefill
-  cmd: |
-    exit_code=0
-    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "not test_ring_joint_mla or (2x2 and pcc_check)" || exit_code=$?
-    exit $exit_code
-  skus:
-    bh_llmbox:
-      timeout: 30
-  owner_id: U094PKWHNJ0 # Petar Milojevic
   team: models
 
 - id: bh-p150-deepseek-prefill-op-tests
