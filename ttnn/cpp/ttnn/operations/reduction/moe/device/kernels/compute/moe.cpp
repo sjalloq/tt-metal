@@ -204,7 +204,7 @@ template <
     uint32_t logk,
     uint32_t input_cb_index,
     uint32_t expert_mask_cb_index,
-    uint32_t masked_temp_cb_index,
+    uint32_t masked_input_cb_index,
     uint32_t index_cb_index,
     uint32_t input_transposed_cb_index,
     uint32_t index_transposed_cb_index,
@@ -223,7 +223,7 @@ void mask_and_topk() {
 
     CircularBuffer input_cb(input_cb_index);
     CircularBuffer expert_mask_cb(expert_mask_cb_index);
-    CircularBuffer masked_temp_cb(masked_temp_cb_index);
+    CircularBuffer masked_input_cb(masked_input_cb_index);
     CircularBuffer index_cb(index_cb_index);
     CircularBuffer input_transposed_cb(input_transposed_cb_index);
     CircularBuffer index_transposed_cb(index_transposed_cb_index);
@@ -234,7 +234,7 @@ void mask_and_topk() {
         transpose_wh_init(input_cb_index, input_transposed_cb_index);
     }
 
-    // Expert mask is the same row broadcast for every Ht row, so wait for all Wt tiles once.
+    // The expert mask is the same for all rows, so wait for all Wt tiles once before the loop.
     expert_mask_cb.wait_front(Wt);
 
     for (uint32_t ht = 0; ht < Ht; ++ht) {
@@ -247,32 +247,30 @@ void mask_and_topk() {
             input_cb.wait_front(2);
             index_cb.wait_front(2);
 
-            // Mask out invalid experts: input + expert_mask (row broadcast) -> masked_temp_cb.
-            // masked_temp_cb is a 2-tile scratch produced/consumed only by this kernel, so the
-            // transpose below reads masked data without re-producing into input_cb (which the
-            // reader owns) -- avoiding a two-producer race, and without a full Ht*Wt masked CB.
+            // Before transposing, add expert_mask to the two input tiles and store the result in masked_input_cb.
+            // Cannot write back to input_cb as the reader kernel already writes into it.
             acquire_dst();
             reconfig_data_format(input_cb_index, expert_mask_cb_index);
             add_bcast_rows_init_short(input_cb_index, expert_mask_cb_index);
             add_tiles_bcast_rows(input_cb_index, expert_mask_cb_index, 0, wt, 0);
             add_tiles_bcast_rows(input_cb_index, expert_mask_cb_index, 1, wt + 1, 1);
-            masked_temp_cb.reserve_back(2);
-            pack_reconfig_data_format(masked_temp_cb_index);
-            pack_tile(0, masked_temp_cb_index);
-            pack_tile(1, masked_temp_cb_index);
-            masked_temp_cb.push_back(2);
+            masked_input_cb.reserve_back(2);
+            pack_reconfig_data_format(masked_input_cb_index);
+            pack_tile(0, masked_input_cb_index);
+            pack_tile(1, masked_input_cb_index);
+            masked_input_cb.push_back(2);
             input_cb.pop_front(2);
             release_dst();
 
             acquire_dst();
             // local sort into k groups
-            masked_temp_cb.wait_front(2);
+            masked_input_cb.wait_front(2);
 
-            reconfig_data_format_srca(masked_temp_cb_index);
-            transpose_wh_init_short(masked_temp_cb_index);
-            transpose_wh_tile(masked_temp_cb_index, 0, 0);
-            transpose_wh_tile(masked_temp_cb_index, 1, 1);
-            masked_temp_cb.pop_front(2);
+            reconfig_data_format_srca(masked_input_cb_index);
+            transpose_wh_init_short(masked_input_cb_index);
+            transpose_wh_tile(masked_input_cb_index, 0, 0);
+            transpose_wh_tile(masked_input_cb_index, 1, 1);
+            masked_input_cb.pop_front(2);
 
             reconfig_data_format_srca(index_cb_index);
             transpose_wh_init_short(index_cb_index);
@@ -408,12 +406,11 @@ void kernel_main() {
     constexpr uint32_t cb_cur_max = get_compile_time_arg_val(15);
     constexpr uint32_t cb_cur_sum = get_compile_time_arg_val(16);
     constexpr uint32_t tile_width = get_compile_time_arg_val(17);
-    constexpr uint32_t masked_temp_cb_index = get_compile_time_arg_val(18);
+    constexpr uint32_t masked_input_cb_index = get_compile_time_arg_val(18);
 
     constexpr uint32_t Kt = K % tile_width == 0 ? K / tile_width : K / tile_width + 1;
 
-    // expert_mask (row broadcast) is applied to each input pair, written to a 2-tile scratch CB
-    // and transposed from there -- no separate full masked-input CB -- then top-k selects.
+    // Apply expert_mask to each input tile pair and run top-k on the masked values.
     mask_and_topk<
         Ht,
         Wt,
@@ -422,7 +419,7 @@ void kernel_main() {
         logk,
         input_cb_index,
         expert_mask_cb_index,
-        masked_temp_cb_index,
+        masked_input_cb_index,
         index_cb_index,
         input_transposed_cb_index,
         index_transposed_cb_index,
