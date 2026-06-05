@@ -39,7 +39,6 @@ inline void llk_math_eltwise_binary_sfpu_mul_int_init() {
 template <bool APPROXIMATE, DataFormat DATA_FORMAT, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void llk_math_eltwise_binary_sfpu_mul_int(
     std::int32_t idst0, std::uint32_t idst1, std::uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
-    LLK_ASSERT(vector_mode == (int)VectorMode::RC, "Quasar currently only supports vector mode RC");
     static_assert(DATA_FORMAT == DataFormat::Int32, "Quasar SFPU mul_int currently supports Int32 only");
     constexpr int tile_stride = NUM_FACES * FACE_R_DIM;
     const int in0_offset = static_cast<int>(idst0) * tile_stride;

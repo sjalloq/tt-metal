@@ -41,7 +41,6 @@ inline void llk_math_eltwise_binary_sfpu_gt_int_init() {
 template <bool APPROXIMATE, DataFormat DATA_FORMAT, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
 inline void llk_math_eltwise_binary_sfpu_gt_int(
     std::uint32_t idst0, std::uint32_t idst1, std::uint32_t odst, int vector_mode = (int)VectorMode::RC) {
-    LLK_ASSERT(vector_mode == (int)VectorMode::RC, "Quasar currently only supports vector mode RC");
     static_assert(DATA_FORMAT == DataFormat::Int32, "Quasar SFPU gt_int currently supports Int32 only");
 
     constexpr int tile_stride = NUM_FACES * FACE_R_DIM;
