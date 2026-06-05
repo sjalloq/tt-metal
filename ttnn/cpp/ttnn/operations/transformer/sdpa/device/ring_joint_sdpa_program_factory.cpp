@@ -381,7 +381,11 @@ tt::tt_metal::ProgramDescriptor RingJointSDPAProgramFactory::create_descriptor(
     // diagonal-tile CB slot is shared with is_causal — needed whenever either is on.
     const uint32_t q_chunk_group_tile_count = q_local_padded_Nt * ring_size;
     const bool is_chunked = tensor_args.is_chunked();
-    const bool diag_tile_enabled = args.is_causal || is_chunked;
+    // kernel_chunked drives the chunked-prefill math in the kernels and the host ring-work planner.
+    // Cross runs the non-causal full-prefill path on chunked-shaped tensors, so exclude it here;
+    // CB/buffer sizing still uses the shape-derived is_chunked.
+    const bool kernel_chunked = is_chunked && !args.is_cross;
+    const bool diag_tile_enabled = args.is_causal || kernel_chunked;
     // Kernel-level is_causal flag carries the legacy local-frame causal-stamp semantics. Chunked
     // prefill is mathematically causal (args.is_causal=True) but uses absolute-coords stamps every
     // ring iter, so the chunked path supersedes the legacy path — mask the flag off here.
@@ -669,7 +673,7 @@ tt::tt_metal::ProgramDescriptor RingJointSDPAProgramFactory::create_descriptor(
         ring_size,
         backward_writes_expected,
         forward_writes_expected,
-        is_chunked,
+        kernel_chunked,
         kv_pad_rotation_enabled,
         q_chunk_group_tile_count,
         q_local_padded_Nt,
@@ -717,7 +721,7 @@ tt::tt_metal::ProgramDescriptor RingJointSDPAProgramFactory::create_descriptor(
         args.is_balanced,
         static_cast<uint32_t>(enable_zigzag_balancing),
         // Reader slot 24: chunked_enabled. Writer/compute use their corresponding slot for use_streaming_compute.
-        static_cast<uint32_t>(is_chunked),
+        static_cast<uint32_t>(kernel_chunked),
         num_active_cores,
         q_chunk_group_tile_count,
         static_cast<uint32_t>(indexed_kv_cache),
@@ -833,7 +837,7 @@ tt::tt_metal::ProgramDescriptor RingJointSDPAProgramFactory::create_descriptor(
         args.is_balanced,
         static_cast<uint32_t>(enable_zigzag_balancing),
         static_cast<std::uint32_t>(writer_out_row_group_h),
-        static_cast<uint32_t>(is_chunked),
+        static_cast<uint32_t>(kernel_chunked),
         q_chunk_group_tile_count,
         active_ring_iter_mask,
         last_active_ring_iter,
@@ -884,7 +888,7 @@ tt::tt_metal::ProgramDescriptor RingJointSDPAProgramFactory::create_descriptor(
         kernel_is_causal,
         args.is_balanced,
         static_cast<uint32_t>(enable_zigzag_balancing),
-        static_cast<uint32_t>(is_chunked),
+        static_cast<uint32_t>(kernel_chunked),
         q_chunk_group_tile_count,
         static_cast<uint32_t>(kv_pad_rotation_enabled),
         kv_pad_q_mapping.q_pre_wrap_start_tile,

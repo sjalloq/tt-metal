@@ -432,6 +432,7 @@ def call_sdpa(
     scale=None,
     kv_cache_batch_idx=None,
     kv_actual_isl=None,
+    is_cross=False,
 ):
     tt_out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
         tt_q,
@@ -446,6 +447,7 @@ def call_sdpa(
         logical_n=logical_n,
         is_causal=is_causal,
         is_balanced=is_balanced,
+        is_cross=is_cross,
         program_config=program_config,
         compute_kernel_config=compute_kernel_config,
         dim=2,
@@ -3240,4 +3242,202 @@ def test_ring_joint_attention_create_chunked_perf_table(model_name, q_chunk_size
     assert utils[-1] > utils[0], (
         f"Expected last chunk util ({utils[-1]:.1f}%) > first chunk util ({utils[0]:.1f}%) "
         f"— prefix grows with chunk index, so util should increase."
+    )
+
+
+# ============================================================================
+# NON-CAUSAL CROSS-ATTENTION VALIDATION (is_cross)
+# ============================================================================
+# Short per-device Q attends NON-causally to a long SP-sharded K/V up to logical_n (LTX-2
+# video->audio: audio Q attends to the full video K/V). is_cross=True fuses the K/V all-gather into
+# the ring SDPA instead of gather+local; the causal chunked-prefill path does not handle this case.
+CROSS_PCC_THRESHOLD = 0.99
+CROSS_RMSE_THRESHOLD = DEFAULT_RMSE_THRESHOLD
+
+# Cross shape configs (mirror TEST_CONFIGS): (nhq_total, head_dim, q_global, kv_global, logical_n).
+# The global shape is set by the model; per-device SP/TP sharding varies with the mesh param.
+CROSS_SHAPE_CONFIGS = [
+    # LTX-2 V2A: audio Q attends to video K/V, head_dim 64. (nhq, head_dim, q_global=SP-padded audio,
+    # kv_global=SP-padded video, logical_n=real video tokens). Shapes are the production V2A shapes
+    # computed from the pipeline (latent_grid + AudioLatentShape).
+    pytest.param(32, 64, 256, 9728, 9690, id="ltx_v2a_stage1_6s"),  # half-res stage 1, 6s
+    pytest.param(32, 64, 256, 38784, 38760, id="ltx_v2a_stage2_1080p_6s"),  # full-res 1080p, 6s
+    pytest.param(32, 64, 384, 87808, 87720, id="ltx_v2a_stage2_1080p_14s"),  # full-res 1080p, 14s
+]
+# LTX V2A mesh layouts (mirror _LTX_TRANSFORMER_MESH_PARAMS): BH Loud Box 2x4 (Linear) + 4x8 ring.
+# The Galaxy/QuietBox-tuned perf MeshConfig does not match these, so the mesh is given explicitly.
+CROSS_MESH_PARAMS = [
+    pytest.param(2, 4, Topology.Linear, id="bh_2x4sp1tp0"),
+    pytest.param(4, 8, Topology.Ring, id="bh_4x8sp1tp0_ring"),
+]
+
+
+def run_ring_joint_sdpa_cross(
+    mesh_config,
+    nhq_total,
+    head_dim,
+    q_global,
+    kv_global,
+    logical_n,
+    q_chunk_size,
+    k_chunk_size=512,
+    tp_size=2,
+    sp_size=4,
+    topology=Topology.Linear,
+    pcc_threshold=CROSS_PCC_THRESHOLD,
+    rmse_threshold=CROSS_RMSE_THRESHOLD,
+):
+    """Validate is_cross ring SDPA against a full-sequence non-causal torch oracle.
+
+    SUT: short Q (q_global) and long K/V (kv_global, real = logical_n) both SP-sharded; is_cross
+    gathers K/V into the ring SDPA and masks K past logical_n. Oracle: non-causal SDPA over the
+    first logical_n keys (true cross-attention).
+    """
+    if mesh_config.num_devices < tp_size * sp_size:
+        pytest.skip(f"cross ring SDPA needs a {tp_size}x{sp_size} mesh ({tp_size * sp_size} chips)")
+    assert nhq_total % tp_size == 0, f"nhq_total {nhq_total} must divide TP {tp_size}"
+    for nm, g in (("q_global", q_global), ("kv_global", kv_global)):
+        assert g % (sp_size * 32) == 0, f"{nm}={g} must be SP/tile-aligned for SP={sp_size}"
+
+    torch.manual_seed(1234)
+
+    sp_axis = 1
+    tp_axis = 0
+    num_links = 2
+    # Ring topology uses the ring fabric (matches the perf harnesses); LTX V2A is Linear on BH 2x4.
+    fabric_config = ttnn.FabricConfig.FABRIC_1D_RING if topology == Topology.Ring else ttnn.FabricConfig.FABRIC_1D
+
+    ttnn.set_fabric_config(
+        fabric_config,
+        ttnn.FabricReliabilityMode.STRICT_INIT,
+        None,
+        ttnn.FabricTensixConfig.DISABLED,
+        ttnn.FabricUDMMode.DISABLED,
+        ttnn.FabricManagerMode.DEFAULT,
+    )
+
+    mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(tp_size, sp_size))
+    try:
+        full_compute_grid = mesh_device.compute_with_storage_grid_size()
+        # SDPA workers on cols [0, x-1); CCL on the last column (mirrors the LTX runtime).
+        sdpa_compute_grid = (full_compute_grid.x - 1, full_compute_grid.y)
+        ccl_column = full_compute_grid.x - 1
+
+        ccl_sub_device_crs = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(full_compute_grid.x - 1, full_compute_grid.y - 1))}
+        )
+        worker_sub_device = ttnn.SubDevice([ccl_sub_device_crs])
+        worker_sub_device_id = ttnn.SubDeviceId(0)
+        sub_device_manager = mesh_device.create_sub_device_manager([worker_sub_device], 0)
+        mesh_device.load_sub_device_manager(sub_device_manager)
+        mesh_device.set_sub_device_stall_group([worker_sub_device_id])
+        ccl_semaphore_handles = create_global_semaphores(mesh_device, ccl_sub_device_crs, 0)
+
+        Q = fa_rand(BATCH_SIZE, nhq_total, q_global, head_dim)
+        K = fa_rand(BATCH_SIZE, nhq_total, kv_global, head_dim)
+        V = fa_rand(BATCH_SIZE, nhq_total, kv_global, head_dim)
+
+        # Q and K/V both SP-sharded (seq, dim 2) and TP-sharded (heads, dim 1); is_cross gathers K/V.
+        sdpa_input_shard_dims = [None, None]
+        sdpa_input_shard_dims[sp_axis] = 2
+        sdpa_input_shard_dims[tp_axis] = 1
+        persistent_kv_shard_dims = [None, None]
+        persistent_kv_shard_dims[tp_axis] = 1
+
+        def shard_to_device(tensor, dims):
+            return ttnn.from_torch(
+                tensor,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh_device,
+                mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=dims),
+            )
+
+        tt_Q = shard_to_device(Q, sdpa_input_shard_dims)
+        tt_K = shard_to_device(K, sdpa_input_shard_dims)
+        tt_V = shard_to_device(V, sdpa_input_shard_dims)
+        persistent_output_buffer_k = shard_to_device(
+            torch.zeros(BATCH_SIZE, nhq_total, kv_global, head_dim), persistent_kv_shard_dims
+        )
+        persistent_output_buffer_v = shard_to_device(
+            torch.zeros(BATCH_SIZE, nhq_total, kv_global, head_dim), persistent_kv_shard_dims
+        )
+
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=sdpa_compute_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+        )
+        compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+
+        tt_out = call_sdpa(
+            tt_Q,
+            tt_K,
+            tt_V,
+            logical_n,
+            is_causal=False,
+            is_balanced=False,
+            is_cross=True,
+            p_buf_k=persistent_output_buffer_k,
+            p_buf_v=persistent_output_buffer_v,
+            program_config=program_config,
+            compute_kernel_config=compute_kernel_config,
+            ccl_semaphore_handles=ccl_semaphore_handles,
+            num_links=num_links,
+            sp_axis=sp_axis,
+            mesh_device=mesh_device,
+            topology=topology,
+            worker_sub_device_id=worker_sub_device_id,
+            ccl_column=ccl_column,
+        )
+
+        main_row_dim = sdpa_input_shard_dims[0] if sdpa_input_shard_dims[0] is not None else -1
+        main_col_dim = sdpa_input_shard_dims[1] if sdpa_input_shard_dims[1] is not None else -1
+        tt_out_torch = ttnn.to_torch(
+            tt_out,
+            mesh_composer=ttnn.create_mesh_composer(mesh_device, ttnn.MeshComposerConfig(main_row_dim, main_col_dim)),
+        )[:, :, :q_global, :]
+
+        # Oracle: true non-causal cross-attention attends only to the first logical_n keys.
+        gt_main = torch_sdpa_reference(Q, K[:, :, :logical_n, :], V[:, :, :logical_n, :], is_causal=False)
+        out_pass_main, out_pcc_main = comp_pcc(gt_main, tt_out_torch, pcc_threshold)
+        rmse_main = torch.sqrt(((gt_main - tt_out_torch) ** 2).mean()).item()
+        logger.info(f"Cross output (q_chunk={q_chunk_size}) - PCC: {out_pcc_main}, RMSE: {rmse_main:.6f}")
+        assert rmse_main < rmse_threshold, f"Cross RMSE {rmse_main:.6f} exceeds threshold {rmse_threshold}"
+        assert out_pass_main, f"Cross PCC {out_pcc_main} below threshold {pcc_threshold}"
+
+    finally:
+        ttnn.close_mesh_device(mesh_device)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+
+
+# === TEST: NON-CAUSAL CROSS-ATTENTION ACCURACY ===
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("tp_size, sp_size, topology", CROSS_MESH_PARAMS)
+@pytest.mark.parametrize("q_chunk_size", [64, 128], ids=["q64", "q128"])
+@pytest.mark.parametrize("nhq_total, head_dim, q_global, kv_global, logical_n", CROSS_SHAPE_CONFIGS)
+def test_ring_joint_attention_sdpa_cross_accuracy(
+    nhq_total, head_dim, q_global, kv_global, logical_n, q_chunk_size, tp_size, sp_size, topology
+):
+    """is_cross=True accuracy: must match the true non-causal cross reference (PCC >= 0.99) — the
+    strict bar the causal chunked approximation misses in test_ring_joint_attention_sdpa_chunked_accuracy.
+    q_chunk=64 matches the per-device audio Q."""
+    run_ring_joint_sdpa_cross(
+        MESH_CONFIG,
+        nhq_total,
+        head_dim,
+        q_global,
+        kv_global,
+        logical_n,
+        q_chunk_size=q_chunk_size,
+        tp_size=tp_size,
+        sp_size=sp_size,
+        topology=topology,
     )
