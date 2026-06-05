@@ -10,6 +10,7 @@ This validates the full MoE pipeline:
 Gate → Dispatch → Routed Experts → Combine → Split → Add Shared.
 """
 
+import os
 import random
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     get_ep_mesh_composer,
     get_sp_mesh_composer,
     get_tp_mesh_composer,
+    load_gate_weights_from_hf,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -53,6 +55,61 @@ from models.demos.deepseek_v3_d_p.tt.moe.visualization_helpers import (
 )
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from tests.ttnn.utils_for_testing import comp_pcc
+
+_DEFAULT_HF_REPO = "deepseek-ai/DeepSeek-V3"
+_LOCAL_FALLBACKS = (
+    "models/demos/deepseek_v3/reference",
+    "/proj_sw/user_dev/deepseek-ai/DeepSeek-R1-0528",
+)
+# std of the real layer-3 gate input; random fallback input is scaled to match this regime.
+_REAL_GATE_INPUT_STD = 0.1147
+_REAL_GATE_INPUT_REF_DIM = 7168
+
+
+def _resolve_model_id() -> str:
+    """Resolve a model identifier (local dir or HF repo ID) for gate weight loading."""
+    env_path = os.getenv("DEEPSEEK_V3_HF_MODEL")
+    if env_path and (Path(env_path) / "model.safetensors.index.json").exists():
+        return env_path
+    for fallback in _LOCAL_FALLBACKS:
+        if (Path(fallback) / "model.safetensors.index.json").exists():
+            return fallback
+    return _DEFAULT_HF_REPO
+
+
+def _try_load_real_gate_weights(num_routed_experts: int, emb_dim: int) -> dict | None:
+    """Try to load real (trained) gate weights from HF; return None on failure."""
+    model_id = _resolve_model_id()
+    try:
+        gate_w = load_gate_weights_from_hf(model_id, layer_idx=3, dtype=torch.bfloat16)
+        gate_w["weight"] = gate_w["weight"][:num_routed_experts, :emb_dim]
+        gate_w["e_score_correction_bias"] = gate_w["e_score_correction_bias"][:num_routed_experts]
+        logger.info(f"Loaded real gate weights from {model_id}")
+        return gate_w
+    except (FileNotFoundError, KeyError) as e:
+        logger.warning(f"Could not load real gate weights ({model_id}): {e}. Using random weights.")
+        return None
+
+
+def _try_load_real_gate_input(total_seq_len: int, emb_dim: int) -> torch.Tensor | None:
+    """Try to load a saved (total_seq_len, emb_dim) gate input tensor; return None on failure."""
+    gate_input_cache = os.environ.get("DEEPSEEK_V3_GATE_INPUT_CACHE")
+    moe_dir = Path(gate_input_cache) if gate_input_cache else Path(__file__).parent.parent.parent / "tt" / "moe"
+
+    for name in ("gate_input_layer3_seq100000.pt", "gate_input_layer3.pt"):
+        path = moe_dir / name
+        if path.exists():
+            saved = torch.load(path, weights_only=True)
+            real_input = saved["gate_input"].squeeze(0).to(torch.bfloat16)
+            if real_input.shape[0] >= total_seq_len:
+                result = real_input[:total_seq_len, :emb_dim]
+            else:
+                repeats = (total_seq_len + real_input.shape[0] - 1) // real_input.shape[0]
+                result = real_input.repeat(repeats, 1)[:total_seq_len, :emb_dim]
+            logger.info(f"Loaded real gate input from {path} (raw {real_input.shape}, sliced to {result.shape})")
+            return result
+
+    return None
 
 
 # dispatch_buffer_capacity_factor below is ceil(N/2) of the most conservative
@@ -226,7 +283,11 @@ def test_ttnn_moe(
         else:
             all_routed_weights = None
             shared_expert_weights = None
-        gate_weights = create_gate_weights(num_routed_experts, emb_dim)
+        # Prefer real (trained) gate weights so the on-device grouped-topk gate sees
+        # well-separated scores; fall back to random only when HF weights are unavailable.
+        gate_weights = _try_load_real_gate_weights(num_routed_experts, emb_dim)
+        if gate_weights is None:
+            gate_weights = create_gate_weights(num_routed_experts, emb_dim)
         profiler.end("weights_creation")
 
         # Build TTNN cache if not already complete
@@ -277,7 +338,17 @@ def test_ttnn_moe(
     profiler.start("input_creation")
 
     # currently cannot use ttnn.empty on x; because indices become ND beyond max dispatch token limit.
-    x = torch.randn(dispatch_group_size, seq_len_per_chip, emb_dim, dtype=torch.bfloat16)
+    # Prefer real gate input (proper magnitude/structure) so the device grouped-topk gate is
+    # exercised on resolvable scores; otherwise scale random noise to the real-input regime.
+    total_seq_len = dispatch_group_size * seq_len_per_chip
+    x = _try_load_real_gate_input(total_seq_len, emb_dim)
+    if x is None:
+        x = (
+            torch.randn(total_seq_len, emb_dim, dtype=torch.bfloat16)
+            * _REAL_GATE_INPUT_STD
+            * (_REAL_GATE_INPUT_REF_DIM / emb_dim)
+        )
+    x = x.view(dispatch_group_size, seq_len_per_chip, emb_dim).to(torch.bfloat16)
     profiler.end("input_creation")
 
     # TtMoe.forward deallocates its input (tt_moe.py:522), so tt_x must be re-uploaded each iter.
